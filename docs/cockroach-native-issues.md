@@ -56,3 +56,7 @@ It also explains [multi-node distribution and failover validation](../README.md#
   throughput/SLO measurements have not been run here.
 - These entries describe current implementation evidence, not a guarantee that
   every Kubernetes version or CockroachDB deployment topology is supported.
+
+## Fork validation
+
+Two runs of the Kubernetes watch suite at Go's default test parallelism saw a pod creation fail with CockroachDB SQLSTATE `57014` (query execution canceled) in a `RangeStream=true/WatchSemantics` case. One run used a dedicated database. The underlying cause remains open. The acceptance runner uses the original harness's `-test.parallel=1` for all suites. A passing serial suite does not establish reliability at the higher concurrency.
