@@ -21,7 +21,7 @@ docker exec "$database" bash -c 'exec 3<>/dev/tcp/127.0.0.1/2379'
 docker run -d --privileged --name "$cluster" --network "container:$database" \
   ghcr.io/k3s-io/k3s:v1.35.4-k3s1 server --datastore-endpoint http://127.0.0.1:2379 \
   --https-listen-port 6443 --disable-agent --disable=traefik,servicelb,metrics-server,local-storage
-kubectl() { docker exec "$cluster" k3s kubectl "$@"; }
+kubectl() { docker exec "$cluster" kubectl "$@"; }
 for ((i=0; i<150; i++)); do
   if kubectl get --raw=/readyz 2>/dev/null | grep -qx ok; then break; fi
   sleep 2
@@ -32,7 +32,7 @@ kubectl patch configmap fork-smoke --type=merge -p '{"data":{"value":"second"}}'
 test "$(kubectl get configmap fork-smoke -o jsonpath='{.data.value}')" = second
 kubectl delete configmap fork-smoke
 # Replay the update and delete from the creation revision.
-timeout 30 docker exec "$cluster" k3s kubectl get --raw \
+timeout 30 docker exec "$cluster" kubectl get --raw \
   "/api/v1/namespaces/default/configmaps?watch=true&fieldSelector=metadata.name%3Dfork-smoke&resourceVersion=$rv&timeoutSeconds=5" > "$events"
 grep -q '"type":"MODIFIED"' "$events"
 grep -q '"type":"DELETED"' "$events"

@@ -1,8 +1,8 @@
 # RoachKine
 
 `cockroach://` uses native CockroachDB serializable transactions, MVCC history,
-and sinkless SQL changefeeds. It targets **CockroachDB v26.2.x** and fresh
-databases. It does not migrate the existing PostgreSQL-compatible Kine schema.
+and sinkless SQL changefeeds. It targets **CockroachDB v26.2.x** and native
+databases, including those initialized by the original native driver. It rejects the existing PostgreSQL-compatible Kine schema.
 
 The maintained [design issue register](docs/cockroach-native-issues.md)
 records limitations, observed failures, workarounds, and remaining validation,
@@ -37,7 +37,7 @@ native driver's SQL connection default is also forced to `serializable`, includi
 changefeed connections, even if the URL or server default requests read committed.
 Do not lower isolation to reduce contention: the supported boundary for write
 independence is the resource counter, and changing isolation requires a new
-correctness argument. Existing `postgres://` behavior is unchanged.
+correctness argument.
 
 ## Revision contract
 
