@@ -1,63 +1,19 @@
 version: 2
 updates:
-
-  # Maintain dependencies for Docker Images
-  - package-ecosystem: "docker"
-    directory: "/"
-    labels:
-      - "kind/dependabot"
+  - package-ecosystem: docker
+    directory: /
     schedule:
-      interval: "weekly"
-
-  - package-ecosystem: "docker"
-    directory: "/package"
-    labels:
-      - "kind/dependabot"
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
-
-  # Maintain dependencies for GitHub Actions
-  # Monthly grouped PR
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    labels:
-      - "kind/dependabot"
+      interval: monthly
+  - package-ecosystem: gomod
+    directory: /
     schedule:
-      interval: "monthly"
+      interval: weekly
     groups:
-      action-deps:
-        patterns:
-          - "*"
-    ignore:
-      - dependency-name: "*"
-        update-types:
-          - "version-update:semver-patch"
-
-  # Maintain dependencies for Go
-  - package-ecosystem: "gomod"
-    open-pull-requests-limit: 15
-    directory: "/"
-    labels:
-      - "kind/dependabot"
-    schedule:
-      interval: "weekly"
-    groups:
-      etcd-dependencies:
-        patterns:
-          - go.etcd.io/*
-    ignore:
-      - dependency-name: k8s.io/*
-
-   # Maintain dependencies for K8s monthly
-  - package-ecosystem: "gomod"
-    directory: "/"
-    labels:
-      - "kind/dependabot"
-    schedule:
-      interval: "monthly"
-    groups:
-      k8s-dependencies:
-        patterns:
-          - k8s.io/*
-    ignore:
-      - dependency-name: "*"
+      etcd:
+        patterns: ["go.etcd.io/*"]
+      kubernetes:
+        patterns: ["k8s.io/*"]

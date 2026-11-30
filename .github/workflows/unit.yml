@@ -8,6 +8,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version-file: go.mod
@@ -17,6 +19,11 @@ jobs:
           docker run -d --name crdb -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v26.2.7 start-single-node --insecure
           timeout 90 bash -c 'until docker exec crdb cockroach sql --insecure -e "SET CLUSTER SETTING kv.rangefeed.enabled=true"; do sleep 1; done'
           docker exec crdb cockroach sql --insecure -e "SET CLUSTER SETTING kv.closed_timestamp.target_duration='100ms'"
+      - name: Build the pre-fork database writer for the reopen test
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/native-kine" 5673427a1580f7285d7cfadd6613fc3583be5dea
+          go build -C "$RUNNER_TEMP/native-kine" -o "$RUNNER_TEMP/original-kine" .
+          echo "KINE_ORIGINAL_BINARY=$RUNNER_TEMP/original-kine" >> "$GITHUB_ENV"
       - run: go test -race -count=1 -timeout=6m ./pkg/cockroach ./pkg/endpoint
         env:
           KINE_COCKROACH_TEST_DSN: postgres://root@localhost:26257/defaultdb?sslmode=disable
