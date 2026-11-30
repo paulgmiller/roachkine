@@ -12,12 +12,11 @@ import (
 	"time"
 
 	"github.com/golang/protobuf/proto"
-	"github.com/k3s-io/kine/pkg/drivers"
-	"github.com/k3s-io/kine/pkg/drivers/generic"
-	"github.com/k3s-io/kine/pkg/metrics"
-	"github.com/k3s-io/kine/pkg/server"
-	"github.com/k3s-io/kine/pkg/tls"
-	"github.com/k3s-io/kine/pkg/util"
+	"github.com/paulgmiller/roachkine/pkg/cockroach"
+
+	"github.com/paulgmiller/roachkine/pkg/server"
+	"github.com/paulgmiller/roachkine/pkg/tls"
+	"github.com/paulgmiller/roachkine/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -37,105 +36,44 @@ const (
 )
 
 type Config struct {
-	GRPCServer            *grpc.Server
-	WaitGroup             *sync.WaitGroup
-	Listener              string
-	Endpoint              string
-	ConnectionPoolConfig  generic.ConnectionPoolConfig
-	ServerTLSConfig       tls.Config
-	BackendTLSConfig      tls.Config
-	MetricsRegisterer     prometheus.Registerer
-	NotifyInterval        time.Duration
-	EmulatedETCDVersion   string
-	CompactInterval       time.Duration
-	CompactIntervalJitter int
-	CompactTimeout        time.Duration
-	CompactMinRetain      int64
-	CompactBatchSize      int64
-	PollBatchSize         int64
-	PollInterval          time.Duration
-	LogFormat             string
-	PeerConfig            drivers.PeerConfig
-	S3Config              drivers.S3Config
+	GRPCServer           *grpc.Server
+	WaitGroup            *sync.WaitGroup
+	Listener             string
+	Endpoint             string
+	ConnectionPoolConfig cockroach.PoolConfig
+	ServerTLSConfig      tls.Config
+	BackendTLSConfig     tls.Config
+	MetricsRegisterer    prometheus.Registerer
+	NotifyInterval       time.Duration
+	EmulatedETCDVersion  string
+	LogFormat            string
 }
 
 type ETCDConfig struct {
-	Endpoints   []string
-	TLSConfig   tls.Config
-	LeaderElect bool
+	Endpoints []string
+	TLSConfig tls.Config
 }
 
 func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
-	var (
-		err        error
-		grpcServer *grpc.Server
-	)
-
 	wg := getOrCreateWaitGroup(config)
-	bctx, bcancel := context.WithCancel(context.Background())
+	bctx, bcancel := context.WithCancel(ctx)
 	defer func() {
 		if rerr != nil {
 			bcancel()
 		}
 	}()
 
-	go func() {
-		<-ctx.Done()
-		if grpcServer != nil {
-			logrus.Infof("Waiting up to %s for graceful shutdown of Kine GRPC server...", GracefulStopTimeout)
-			timer := time.AfterFunc(GracefulStopTimeout, grpcServer.Stop)
-			defer timer.Stop()
-			grpcServer.GracefulStop()
-		}
-		bcancel()
-	}()
-
-	leaderElect, backend, err := drivers.New(bctx, wg, &drivers.Config{
-		MetricsRegisterer:     config.MetricsRegisterer,
-		Endpoint:              config.Endpoint,
-		BackendTLSConfig:      config.BackendTLSConfig,
-		ConnectionPoolConfig:  config.ConnectionPoolConfig,
-		CompactInterval:       config.CompactInterval,
-		CompactIntervalJitter: config.CompactIntervalJitter,
-		CompactTimeout:        config.CompactTimeout,
-		CompactMinRetain:      config.CompactMinRetain,
-		CompactBatchSize:      config.CompactBatchSize,
-		PollBatchSize:         config.PollBatchSize,
-		PollInterval:          config.PollInterval,
-		PeerConfig:            config.PeerConfig,
-		S3Config:              config.S3Config,
+	backend, err := cockroach.New(bctx, wg, &cockroach.Config{
+		MetricsRegisterer:    config.MetricsRegisterer,
+		Endpoint:             config.Endpoint,
+		BackendTLSConfig:     config.BackendTLSConfig,
+		ConnectionPoolConfig: config.ConnectionPoolConfig,
 	})
 
 	if err != nil {
-		// Don't print the endpoint string in the error message as it may contain
-		// credentials - but we do want to indicate whether the failure was in the
-		// default or provided value.
-		epType := "default endpoint"
-		if config.Endpoint != "" {
-			epType = "configured endpoint"
-		}
-		return ETCDConfig{}, fmt.Errorf("failed to create driver for %s: %w", epType, err)
+		return ETCDConfig{}, fmt.Errorf("open CockroachDB: %w", err)
 	}
-
-	if backend == nil {
-		bcancel()
-		return ETCDConfig{
-			Endpoints:   strings.Split(config.Endpoint, ","),
-			TLSConfig:   config.BackendTLSConfig,
-			LeaderElect: leaderElect,
-		}, nil
-	}
-
-	if config.MetricsRegisterer != nil {
-		config.MetricsRegisterer.MustRegister(
-			metrics.SQLTotal,
-			metrics.SQLTime,
-			metrics.CompactTotal,
-			metrics.InsertErrorsTotal,
-		)
-	}
-
-	grpcServer, err = getOrCreateGRPCServer(config)
+	grpcServer, err := getOrCreateGRPCServer(config)
 	if err != nil {
 		return ETCDConfig{}, fmt.Errorf("creating GRPC server: %w", err)
 	}
@@ -148,26 +86,31 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 	b := server.New(backend, endpointScheme(config), config.NotifyInterval, config.EmulatedETCDVersion)
 	b.Register(grpcServer)
 
-	// Create raw listener and wrap in cmux for protocol switching
+	// Open the configured Unix or TCP listener.
 	listener, err := createListener(bctx, config)
 	if err != nil {
 		return ETCDConfig{}, fmt.Errorf("creating listener: %w", err)
 	}
 
+	wg.Go(func() {
+		<-bctx.Done()
+		timer := time.AfterFunc(GracefulStopTimeout, grpcServer.Stop)
+		defer timer.Stop()
+		grpcServer.GracefulStop()
+	})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		if err := grpcServer.Serve(listener); err != nil && !errors.Is(err, context.Canceled) {
-			logrus.Errorf("Kine GPRC server exited: %v", err)
+			logrus.Errorf("RoachKine gRPC server exited: %v", err)
 		}
 	}()
 
 	endpoint := endpointURL(config, listener)
-	logrus.Infof("Kine available at %s", endpoint)
+	logrus.Infof("RoachKine available at %s", endpoint)
 
 	return ETCDConfig{
-		LeaderElect: leaderElect,
-		Endpoints:   []string{endpoint},
+		Endpoints: []string{endpoint},
 		TLSConfig: tls.Config{
 			CAFile: config.ServerTLSConfig.CAFile,
 		},

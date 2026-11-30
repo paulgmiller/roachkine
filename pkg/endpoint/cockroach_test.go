@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/k3s-io/kine/pkg/endpoint"
+	"github.com/paulgmiller/roachkine/pkg/endpoint"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 

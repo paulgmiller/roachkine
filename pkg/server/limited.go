@@ -28,7 +28,6 @@ func (l *LimitedServer) Range(ctx context.Context, r *etcdserverpb.RangeRequest)
 func (l *LimitedServer) Txn(ctx context.Context, txn *etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
 	// Compaction bookkeeping has no resource scope. Keep its value at zero
 	// for scoped backends so it cannot invalidate unrelated resource caches.
-	_, scoped := l.backend.(ScopedBackend)
 	var err error
 	l, err = l.forTxn(ctx, txn)
 	if err != nil {
@@ -43,12 +42,9 @@ func (l *LimitedServer) Txn(ctx context.Context, txn *etcdserverpb.TxnRequest) (
 	if rev, key, value, lease, ok := isUpdate(txn); ok {
 		return l.update(ctx, rev, key, value, lease)
 	}
-	if ver, value, ok := isCompact(txn); ok {
-		if scoped {
-			value = []byte("0")
-		}
-		resp, err := l.compact(ctx, ver, value)
-		if scoped && resp != nil {
+	if ver, _, ok := isCompact(txn); ok {
+		resp, err := l.compact(ctx, ver, []byte("0"))
+		if resp != nil {
 			// Kubernetes feeds this header back into its next compaction
 			// request. There is no global revision for it to compact.
 			resp.Header.Revision = 0

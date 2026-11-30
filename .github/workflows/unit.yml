@@ -1,38 +1,26 @@
-name: Unit Tests
-on:
-  push:
-    branches: [main, master]
-    paths-ignore:
-      - "**.md"
-      - ".github/workflows/actionlint.yaml"
-  pull_request:
-    branches: [main, master]
-    paths-ignore:
-      - "**.md"
-      - ".github/workflows/actionlint.yaml"
-
+name: RoachKine
+on: [push, pull_request]
 permissions:
   contents: read
-
 jobs:
-  unit-tests:
-    name: Unit Tests
+  native:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 90
     steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
-
-    - name: Setup Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-      with:
-        go-version: '1.26'
-
-    - name: Go Unit Tests
-      run: go test -cover -tags=test ./...
-      env:
-        CGO_ENABLED: "1"
-
-    - name: Go Unit Tests nocgo
-      run: go test -cover -tags=test ./...
-      env:
-        CGO_ENABLED: "0"
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: make build test image
+      - name: Start disposable database
+        run: |
+          docker run -d --name crdb -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v26.2.7 start-single-node --insecure
+          timeout 90 bash -c 'until docker exec crdb cockroach sql --insecure -e "SET CLUSTER SETTING kv.rangefeed.enabled=true"; do sleep 1; done'
+          docker exec crdb cockroach sql --insecure -e "SET CLUSTER SETTING kv.closed_timestamp.target_duration='100ms'"
+      - run: go test -race -count=1 -timeout=6m ./pkg/cockroach ./pkg/endpoint
+        env:
+          KINE_COCKROACH_TEST_DSN: postgres://root@localhost:26257/defaultdb?sslmode=disable
+      - run: scripts/test-apiserver
+        env:
+          KINE_ENDPOINT: cockroach://root@localhost:26257/upstream?sslmode=disable&registry-prefix=/
+      - run: scripts/test-k3s crdb

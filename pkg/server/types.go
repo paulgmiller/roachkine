@@ -2,10 +2,9 @@ package server
 
 import (
 	"context"
-	"database/sql"
+
 	"fmt"
 
-	"github.com/k3s-io/kine/pkg/query"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,16 +21,13 @@ var (
 	ErrGRPCUnhealthy = rpctypes.ErrGRPCUnhealthy
 )
 
-func NewErrSQLInsertFailed(err error) error {
-	return status.Error(codes.Unavailable, "etcdserver: failed to insert row: "+err.Error())
-}
-
 const (
 	HealthKey = `/registry/health`
 	HealthVal = `{"health":"true"}`
 )
 
 type Backend interface {
+	Scope(ctx context.Context, key, end string) (Backend, string, error)
 	Start(ctx context.Context) error
 	Get(ctx context.Context, key string, revision int64, keysOnly bool) (int64, *KeyValue, error)
 	Create(ctx context.Context, key string, value []byte, lease int64) (int64, error)
@@ -44,51 +40,6 @@ type Backend interface {
 	DbSize(ctx context.Context) (int64, error)
 	CurrentRevision(ctx context.Context) (int64, error)
 	Compact(ctx context.Context, revision int64) (int64, error)
-}
-
-// ScopedBackend selects an independent revision domain for a key range. The
-// domain identifier is used to reject transactions spanning revision domains.
-// Implementations must return an error for ranges crossing domain boundaries.
-// Backends without this capability retain the global etcd revision contract.
-type ScopedBackend interface {
-	Scope(ctx context.Context, key, end string) (Backend, string, error)
-}
-
-type Dialect interface {
-	ListCurrent(ctx context.Context, key, end string, limit int64, includeDeleted, keysOnly bool) (*sql.Rows, error)
-	List(ctx context.Context, key, end string, limit, revision int64, includeDeleted, keysOnly bool) (*sql.Rows, error)
-	CountCurrent(ctx context.Context, key, end string) (int64, int64, error)
-	Count(ctx context.Context, key, end string, revision int64) (int64, int64, int64, error)
-	CurrentRevision(ctx context.Context) (int64, error)
-	After(ctx context.Context, key, end string, rev, limit int64) (*sql.Rows, error)
-	PrepareAfter(ctx context.Context, limit int64) (*query.Stmt, error)
-	QueryAfter(ctx context.Context, stmt *query.Stmt, rev int64) (*sql.Rows, error)
-	Insert(ctx context.Context, key string, created, deleted bool, previousRevision int64, ttl int64, value []byte) (int64, error)
-	DeleteRevision(ctx context.Context, revision int64) error
-	GetCompactRevision(ctx context.Context) (int64, error)
-	SetCompactRevision(ctx context.Context, revision int64) error
-	Compact(ctx context.Context, from, to int64) (int64, error)
-	PostCompact(ctx context.Context) error
-	Fill(ctx context.Context, revision int64) error
-	IsFill(key string) bool
-	IsTxRetry(err error) bool
-	BeginTx(ctx context.Context, opts *sql.TxOptions) (Transaction, error)
-	GetSize(ctx context.Context) (int64, error)
-	FillRetryDelay(ctx context.Context)
-	TranslateStartKey(startKey string) string
-}
-
-type Transaction interface {
-	Commit() error
-	MustCommit()
-	Rollback() error
-	MustRollback()
-	GetCompactRevision(ctx context.Context) (int64, error)
-	SetCompactRevision(ctx context.Context, revision int64) error
-	Compact(ctx context.Context, from, to int64) (int64, error)
-	Insert(ctx context.Context, key string, created, deleted bool, previousRevision int64, ttl int64, value []byte) (int64, error)
-	DeleteRevision(ctx context.Context, revision int64) error
-	CurrentRevision(ctx context.Context) (int64, error)
 }
 
 type KeyValue struct {

@@ -6,14 +6,14 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"strings"
+
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/k3s-io/kine/pkg/app"
-	"github.com/k3s-io/kine/pkg/drivers/sqlite"
-	"github.com/k3s-io/kine/pkg/endpoint"
+	"github.com/paulgmiller/roachkine/pkg/app"
+
+	"github.com/paulgmiller/roachkine/pkg/endpoint"
 	"github.com/sirupsen/logrus"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/kubernetes"
@@ -61,17 +61,14 @@ func RunEtcd(t testing.TB, cfg *embed.Config) *kubernetes.Client {
 	config.WaitGroup = wg
 	config.Listener = cfg.ListenClientUrls[0].String()
 	config.NotifyInterval = cfg.WatchProgressNotifyInterval
-	config.CompactInterval = 0
-	config.CompactMinRetain = 0
 
 	// use a unique database for each test
-	dsn, err := setDatabasePath(config.Endpoint, cfg.Dir)
-	if err != nil {
-		t.Fatalf("Failed to set database path: %v", err)
+	u, err := url.Parse(config.Endpoint)
+	if err != nil || u.Scheme != "cockroach" {
+		t.Fatal("set KINE_ENDPOINT to the test cockroach:// URL")
 	}
-	config.Endpoint = dsn
-	setObjectStorePath(&config, cfg.Dir)
-
+	u.Path += fmt.Sprintf("%.8x", sha256.Sum256([]byte(cfg.Dir)))
+	config.Endpoint = u.String()
 	e, err := endpoint.Listen(ctx, config)
 	if err != nil {
 		t.Fatal(err)
@@ -85,91 +82,44 @@ func RunEtcd(t testing.TB, cfg *embed.Config) *kubernetes.Client {
 	// We don't have a ready channel, so just sleep for a bit
 	time.Sleep(time.Second)
 
-	client, err := kubernetes.New(clientv3.Config{
+	clientConfig := clientv3.Config{
 		TLS:         tlsConfig,
 		Endpoints:   e.Endpoints,
 		DialTimeout: 10 * time.Second,
 		DialOptions: []grpc.DialOption{grpc.WithBlock()},
 		Logger:      zaptest.NewLogger(t, zaptest.Level(zapcore.ErrorLevel)).Named("etcd-client"),
-	})
+	}
+	if os.Getenv("ROACHKINE_SPLIT_TEST") == "true" {
+		config.Listener = "unix://" + cfg.Dir + "/reader.sock"
+		reader, err := endpoint.Listen(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readConfig := clientConfig
+		readConfig.Endpoints = reader.Endpoints
+		readClient, err := clientv3.New(readConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { readClient.Close() })
+		clientConfig.DialOptions = append(clientConfig.DialOptions,
+			grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == "/etcdserverpb.KV/Range" {
+					cc = readClient.ActiveConnection()
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}),
+			grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				return stream(ctx, desc, readClient.ActiveConnection(), method, opts...)
+			}))
+	}
+	client, err := kubernetes.New(clientConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { client.Close() })
 	kubernetesRecorder := storagetesting.NewKubernetesRecorder(client.Kubernetes)
 	client.KV = storagetesting.NewKVRecorder(client.KV, kubernetesRecorder)
 	client.Kubernetes = kubernetesRecorder
 	return client
-}
-
-// setObjectStorePath isolates remote state for drivers whose local database
-// path is not enough to separate test instances.
-func setObjectStorePath(config *endpoint.Config, dir string) {
-	scheme, _, _ := strings.Cut(config.Endpoint, "://")
-	if scheme != "t4" || config.S3Config.Bucket == "" {
-		return
-	}
-
-	folder := strings.TrimSuffix(config.S3Config.Folder, "/")
-	hash := databaseHash(dir)
-	if folder == "" {
-		config.S3Config.Folder = hash
-		return
-	}
-	config.S3Config.Folder = folder + "/" + hash
-}
-
-func setDatabasePath(endpoint, dir string) (string, error) {
-	// append a hash of the temp dir to the db name for remote engines where we cannot set the db path directly
-	hash := databaseHash(dir)
-	scheme, dsn, _ := strings.Cut(endpoint, "://")
-	switch scheme {
-	case "split":
-		// use the logic for whatever the actual driver is to inject the dir
-		dsn, driverName, _ := strings.Cut(dsn, "&driver=")
-		dsn, err := setDatabasePath(driverName+"://"+dsn, dir)
-		if err != nil {
-			return "", err
-		}
-		_, dsn, _ = strings.Cut(dsn, "://")
-		return "split://" + dsn + "&driver=" + driverName, nil
-	case "memory":
-		return endpoint, nil
-	case "", "sqlite", "litestream":
-		// empty scheme means default sqlite db
-		if scheme == "" {
-			scheme = "sqlite"
-		}
-		return fmt.Sprintf("%s://%s/state.db?%s", scheme, dir, sqlite.DefaultParams), nil
-	case "nats", "jetstream":
-		// nats doesn't have databases, so set the bucket param instead
-		ep, err := url.Parse(endpoint)
-		if err != nil {
-			return "", err
-		}
-		v := ep.Query()
-		v.Set("bucket", hash)
-		ep.RawQuery = v.Encode()
-		if ep.Host == "" {
-			ep.Opaque = "//" + ep.Path
-		}
-		return ep.String(), nil
-	case "mysql":
-		//  mysql DSNs are not valid URLs, so just insert the hash before the query string, if any
-		path, query, _ := strings.Cut(endpoint, "?")
-		return path + hash + "?" + query, nil
-	case "t4":
-		hash = dir
-		fallthrough
-	default:
-		ep, err := url.Parse(endpoint)
-		if err != nil {
-			return "", err
-		}
-		ep.Path += hash
-		return ep.String(), nil
-	}
-}
-
-func databaseHash(dir string) string {
-	return fmt.Sprintf("%.8x", sha256.Sum256([]byte(dir)))
 }

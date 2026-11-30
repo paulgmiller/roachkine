@@ -3,8 +3,9 @@
 This is a continuing issue register for the experimental `cockroach://` driver.
 Keep entries after mitigation: a workaround changes the consequence, not the
 underlying tradeoff. Update validation status when tests or measurements change.
-The [driver README](../pkg/drivers/cockroach/README.md) describes configuration,
+The [driver README](../README.md) describes configuration,
 transaction isolation, key layout, and the supported revision contract.
+It also explains [multi-node distribution and failover validation](../README.md#what-multi-node-distribution-and-failover-validation-means).
 
 | Issue | Failure mode or constraint | Mitigation in this implementation | Remaining cost / validation |
 | --- | --- | --- | --- |

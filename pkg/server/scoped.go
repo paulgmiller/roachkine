@@ -8,11 +8,7 @@ import (
 )
 
 func (l *LimitedServer) forRange(ctx context.Context, key, end []byte) (*LimitedServer, error) {
-	s, ok := l.backend.(ScopedBackend)
-	if !ok {
-		return l, nil
-	}
-	b, _, err := s.Scope(ctx, string(key), string(end))
+	b, _, err := l.backend.Scope(ctx, string(key), string(end))
 	if err != nil {
 		return nil, err
 	}
@@ -22,10 +18,6 @@ func (l *LimitedServer) forRange(ctx context.Context, key, end []byte) (*Limited
 }
 
 func (l *LimitedServer) forTxn(ctx context.Context, txn *etcdserverpb.TxnRequest) (*LimitedServer, error) {
-	s, ok := l.backend.(ScopedBackend)
-	if !ok {
-		return l, nil
-	}
 	var backend Backend
 	var domain string
 	var txnKey []byte
@@ -35,7 +27,7 @@ func (l *LimitedServer) forTxn(ctx context.Context, txn *etcdserverpb.TxnRequest
 		if len(end) != 0 || (backend != nil && !bytes.Equal(txnKey, key)) {
 			return ErrNotSupported
 		}
-		b, d, err := s.Scope(ctx, string(key), string(end))
+		b, d, err := l.backend.Scope(ctx, string(key), string(end))
 		if err != nil {
 			return err
 		}

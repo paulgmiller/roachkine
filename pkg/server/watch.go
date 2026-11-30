@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,7 +45,7 @@ func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 	logrus.Tracef("WATCH SERVER CREATE server=%d", w.id)
 
 	go wait.PollUntilContextCancel(ws.Context(), s.limited.notifyInterval, false, func(ctx context.Context) (bool, error) {
-		w.ProgressIfSynced(ctx)
+		w.scopedProgress(ctx, false)
 		return false, nil
 	})
 
@@ -64,7 +63,7 @@ func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 			w.Cancel(cr.WatchId, 0, 0, nil)
 		}
 		if pr := msg.GetProgressRequest(); pr != nil {
-			w.Progress(ws.Context())
+			w.scopedProgress(ws.Context(), true)
 		}
 	}
 }
@@ -177,20 +176,6 @@ func (s *server) maxRevision(watchId int64) int64 {
 	return maxRev
 }
 
-// minRevision return the lowest revision sent to any watch. If no watches are
-// present, this returns MaxInt64.
-func (s *server) minRevision() int64 {
-	s.RLock()
-	defer s.RUnlock()
-	var minRev int64 = math.MaxInt64
-	for _, rev := range s.maxRev {
-		if minRev > rev.r {
-			minRev = rev.r
-		}
-	}
-	return minRev
-}
-
 // watcher holds state for a single Watch StreamServer
 // Each StreamServer may have multiple watches over different keys; each watch has a globally unique ID
 // Individual watches may (at time of creation) opt in to receving periodic progress notifications,
@@ -207,7 +192,6 @@ type watcher struct {
 	backends map[int64]Backend
 	periodic map[int64]bool
 	domains  map[int64]string
-	notify   atomic.Bool
 }
 
 func (w *watcher) Create(ctx context.Context, r *etcdserverpb.WatchCreateRequest) {
@@ -222,16 +206,10 @@ func (w *watcher) Create(ctx context.Context, r *etcdserverpb.WatchCreateRequest
 		w.CancelEarly(ctx, ErrCompacted)
 		return
 	}
-	backend := w.backend
-	domain := ""
-	_, scoped := backend.(ScopedBackend)
-	if s, ok := backend.(ScopedBackend); ok {
-		var err error
-		backend, domain, err = s.Scope(ctx, string(r.Key), string(r.RangeEnd))
-		if err != nil {
-			w.CancelEarly(ctx, err)
-			return
-		}
+	backend, domain, err := w.backend.Scope(ctx, string(r.Key), string(r.RangeEnd))
+	if err != nil {
+		w.CancelEarly(ctx, err)
+		return
 	}
 
 	// NOTE: this lock is not released until watch() sends the created response,
@@ -260,11 +238,8 @@ func (w *watcher) Create(ctx context.Context, r *etcdserverpb.WatchCreateRequest
 		end = ""
 	}
 
-	var progressCh chan int64
-	if r.ProgressNotify || scoped {
-		progressCh = make(chan int64)
-		w.progress[id] = progressCh
-	}
+	progressCh := make(chan int64)
+	w.progress[id] = progressCh
 
 	logrus.Tracef("WATCH CREATE server=%d, id=%d, key=%s, end=%s, revision=%d, progressNotify=%v, watchCount=%d", w.id, id, key, end, startRevision, r.ProgressNotify, len(w.watches))
 
@@ -343,13 +318,12 @@ func (w *watcher) watch(ctx context.Context, backend Backend, key, end string, i
 			continue
 		}
 		if !progressNotify && !forceProgress && len(events) == 0 {
-			if _, scoped := w.backend.(ScopedBackend); scoped {
-				w.server.Lock()
-				if tracked := w.server.maxRev[id]; tracked != nil && revision > tracked.r {
-					tracked.r = revision
-				}
-				w.server.Unlock()
+
+			w.server.Lock()
+			if tracked := w.server.maxRev[id]; tracked != nil && revision > tracked.r {
+				tracked.r = revision
 			}
+			w.server.Unlock()
 		} else {
 			if err := w.server.send(id, revision, 0, events, false, false, "", forceProgress); err != nil {
 				w.Cancel(id, 0, 0, err)
@@ -455,85 +429,6 @@ func (w *watcher) Close() {
 	}
 	w.Unlock()
 	w.wg.Wait()
-}
-
-// Progress requests a progress report if all watchers are synced.
-// The apiserver may spam progress requests every 100ms while waiting for caches to sync.
-// This handler sets a flag indicating that notification has been requested and
-// starts a goroutine to check the flag and send a notification if all watchers
-// are synced.
-// Ref: https://github.com/etcd-io/etcd/blob/v3.5.27/server/mvcc/watchable_store.go#L519-L523
-// Ref: https://github.com/kubernetes/kubernetes/blob/v1.35.1/staging/src/k8s.io/apiserver/pkg/storage/cacher/progress/watch_progress.go#L34-L36
-func (w *watcher) Progress(ctx context.Context) {
-	if _, ok := w.backend.(ScopedBackend); ok {
-		w.scopedProgress(ctx, true)
-		return
-	}
-	logrus.Tracef("WATCH REQUEST PROGRESS server=%d", w.id)
-	if w.notify.CompareAndSwap(false, true) {
-		go w.ProgressAll(ctx)
-	}
-}
-
-// ProgressAll sends a broadcast watch progress notification if all
-// watches on this server are synced.
-func (w *watcher) ProgressAll(ctx context.Context) {
-	if !w.notify.Load() {
-		return
-	}
-
-	// If all watchers are synced, send a broadcast progress notification with the latest revision.
-	rev, err := w.backend.CurrentRevision(ctx)
-	if err != nil {
-		logrus.Errorf("Failed to get current revision for ProgressNotify: %v", err)
-		return
-	}
-
-	w.RLock()
-	defer w.RUnlock()
-	w.notify.Store(false)
-
-	if minRev := w.server.minRevision(); minRev < rev {
-		logrus.Tracef("WATCH SEND PROGRESS FAILED ALL READERS NOT SYNCED server=%d, minRev=%d, revision=%d", w.id, minRev, rev)
-		return
-	}
-
-	logrus.Tracef("WATCH SEND PROGRESS server=%d, revision=%d", w.id, rev)
-	go w.server.Send(invalidWatchID, rev, 0, nil, false, false, "")
-}
-
-// ProgressIfSynced sends a progress report on any channels that are synced.
-func (w *watcher) ProgressIfSynced(ctx context.Context) {
-	if _, ok := w.backend.(ScopedBackend); ok {
-		w.scopedProgress(ctx, false)
-		return
-	}
-	logrus.Tracef("WATCH PROGRESS TICK server=%d", w.id)
-	if w.notify.Load() {
-		// Do not send direct progress to individual to watches if broadcast progress has been requested.
-		// This avoids sending unxpected double-progress - one broadcast in response to the request, another direct from this timer.
-		return
-	}
-
-	rev, err := w.backend.CurrentRevision(ctx)
-	if err != nil {
-		logrus.Errorf("Failed to get current revision for ProgressNotify: %v", err)
-		return
-	}
-
-	w.RLock()
-	defer w.RUnlock()
-
-	// Send revision to all synced channels
-	for id, progressCh := range w.progress {
-		if w.server.maxRevision(id) == rev {
-			logrus.Tracef("WATCH PROGRESS TICK server=%d, id=%d, revision=%d synced", w.id, id, rev)
-			select {
-			case progressCh <- rev:
-			default:
-			}
-		}
-	}
 }
 
 // A directed response is essential: a broadcast revision would advance every

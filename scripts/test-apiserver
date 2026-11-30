@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${KINE_ENDPOINT:?set KINE_ENDPOINT to a disposable CockroachDB endpoint with registry-prefix=/}"
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+source_dir=$(go list -m -f '{{.Dir}}' k8s.io/apiserver)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -R "$source_dir/." "$work"
+chmod -R u+w "$work"
+cd "$work"
+grep -rlF 'k8s.io/apiserver/pkg/storage/etcd3/testserver' pkg/ | xargs sed -i 's|k8s.io/apiserver/pkg/storage/etcd3/testserver|github.com/paulgmiller/roachkine/pkg/testserver|g'
+sed -i 's|client.KV.Put(ctx, "increaseRV", "ok")|client.KV.Put(ctx, "/pods", "ok")|' pkg/storage/etcd3/store_test.go
+go mod edit -replace "github.com/paulgmiller/roachkine=$root"
+go mod tidy
+mkdir -p bin
+go test -c -o "$work/bin/" ./pkg/storage/etcd3/...
+# These cases depend on imperative global compaction.
+excluded='^(TestCompact|TestCompactConflict|TestCompactRevision|TestList|TestListInconsistentContinuation|TestWatchChanSyncStreamCompactionError|TestWatch)$'
+for mode in false true; do
+  export ROACHKINE_SPLIT_TEST=$mode
+  for suite in bin/*.test; do
+    "$suite" -test.count=1 -test.parallel=1 -test.timeout=20m "-test.skip=$excluded"
+  done
+  bin/etcd3.test '-test.run=^TestWatch$' '-test.skip=^TestWatch$/^WatchFromZero$' -test.timeout=15m
+done
