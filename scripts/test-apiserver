@@ -22,5 +22,5 @@ for mode in false true; do
   for suite in bin/*.test; do
     "$suite" -test.count=1 -test.parallel=1 -test.timeout=20m "-test.skip=$excluded"
   done
-  bin/etcd3.test '-test.run=^TestWatch$' '-test.skip=^TestWatch$/^WatchFromZero$' -test.timeout=15m
+  bin/etcd3.test -test.count=1 -test.parallel=1 '-test.run=^TestWatch$' '-test.skip=^TestWatch$/^WatchFromZero$' -test.timeout=15m
 done
