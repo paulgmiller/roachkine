@@ -12,9 +12,14 @@ cleanup() {
 }
 trap cleanup EXIT
 docker run -d --name "$store" --network "container:$database" roachkine:local \
-  --endpoint "cockroach://root@localhost:26257/k3s$suffix?sslmode=disable"
+  --metrics-bind-address 0 --endpoint "cockroach://root@localhost:26257/k3s$suffix?sslmode=disable"
+for ((i=0; i<60; i++)); do
+  if docker exec "$database" bash -c 'exec 3<>/dev/tcp/127.0.0.1/2379' 2>/dev/null; then break; fi
+  sleep 1
+done
+docker exec "$database" bash -c 'exec 3<>/dev/tcp/127.0.0.1/2379'
 docker run -d --privileged --name "$cluster" --network "container:$database" \
-  ghcr.io/k3s-io/k3s:v1.35.4-k3s1 server --datastore-endpoint http://localhost:2379 \
+  ghcr.io/k3s-io/k3s:v1.35.4-k3s1 server --datastore-endpoint http://127.0.0.1:2379 \
   --https-listen-port 6443 --disable-agent --disable=traefik,servicelb,metrics-server,local-storage
 kubectl() { docker exec "$cluster" k3s kubectl "$@"; }
 for ((i=0; i<150; i++)); do
