@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,21 +12,6 @@ import (
 	"github.com/paulgmiller/roachkine/pkg/server"
 	"github.com/prometheus/client_golang/prometheus"
 )
-
-var hlcPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
-
-func translate(err error) error {
-	if err == nil {
-		return nil
-	}
-	// SQLSTATE 72000 is snapshot_too_old; older releases also surface the
-	// GC threshold as an XX000 error. Do not translate unrelated SQL errors.
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) && (pe.Code == "72000" || strings.Contains(pe.Message, "must be after replica GC threshold") || strings.Contains(pe.Message, "must be after GC threshold")) {
-		return server.ErrCompacted
-	}
-	return err
-}
 
 func (b *backend) retry(ctx context.Context, fn func(pgx.Tx) error) error {
 	for attempt := 0; ; attempt++ {
@@ -43,7 +26,7 @@ func (b *backend) retry(ctx context.Context, fn func(pgx.Tx) error) error {
 		_ = tx.Rollback(ctx)
 		var pe *pgconn.PgError
 		if !errors.As(err, &pe) || pe.Code != "40001" || attempt >= 20 {
-			return translate(err)
+			return err
 		}
 		b.metrics.WithLabelValues("transaction_retry").Inc()
 		delay := time.Duration(1<<min(attempt, 7)) * time.Millisecond
@@ -71,28 +54,32 @@ func scanKV(row scanner) (*server.KeyValue, error) {
 // the next revision are ordered with every other writer in this domain.
 func (b *backend) lockForWrite(ctx context.Context, tx pgx.Tx, key string) (int64, *server.KeyValue, error) {
 	var rev int64
-	if err := tx.QueryRow(ctx, `SELECT revision FROM kine_crdb_domains WHERE domain=$1 FOR UPDATE`, b.domain).Scan(&rev); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1 FOR UPDATE`, b.domain).Scan(&rev); err != nil {
 		return 0, nil, err
 	}
-	current, err := scanKV(tx.QueryRow(ctx, `SELECT `+columns+` FROM kine_crdb_objects WHERE domain=$1 AND key=$2`, b.domain, []byte(key)))
+	current, err := scanKV(tx.QueryRow(ctx, `SELECT `+columns+` FROM rk_versions WHERE domain=$1 AND key=$2 AND until_revision IS NULL`, b.domain, []byte(key)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return rev, nil, nil
 	}
 	return rev, current, err
 }
 
-// recordRevision advances the counter and creates the watch anchor in the
-// same transaction as the object write.
-func (b *backend) recordRevision(ctx context.Context, tx pgx.Tx, current int64, key, operation string) (int64, error) {
+// Keep write times monotonic within the domain so that a retained revision
+// can never depend on a predecessor that is already eligible for TTL.
+func (b *backend) nextRevision(ctx context.Context, tx pgx.Tx, current int64) (int64, time.Time, error) {
 	if current == math.MaxInt64 {
-		return current, errors.New("resource revision exhausted")
+		return current, time.Time{}, errors.New("resource revision exhausted")
 	}
-	next := current + 1
-	if _, err := tx.Exec(ctx, `UPDATE kine_crdb_domains SET revision=$2 WHERE domain=$1`, b.domain, next); err != nil {
-		return next, err
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO kine_crdb_anchors(domain,revision,key,operation) VALUES ($1,$2,$3,$4)`, b.domain, next, []byte(key), operation)
-	return next, err
+	var written time.Time
+	err := tx.QueryRow(ctx, `UPDATE rk_domains SET revision=revision+1, written_at=greatest(written_at,statement_timestamp())
+ WHERE domain=$1 RETURNING written_at`, b.domain).Scan(&written)
+	return current + 1, written, err
+}
+
+func (b *backend) closeVersion(ctx context.Context, tx pgx.Tx, previous, next int64, written time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE rk_versions SET until_revision=$3,purge_at=$4
+ WHERE domain=$1 AND mod_revision=$2`, b.domain, previous, next, written.Add(b.history))
+	return err
 }
 
 func (b *backend) Create(ctx context.Context, key string, value []byte, lease int64) (int64, error) {
@@ -115,14 +102,14 @@ func (b *backend) Create(ctx context.Context, key string, value []byte, lease in
 		if current != nil {
 			return server.ErrKeyExists
 		}
-		rev, err = scoped.recordRevision(ctx, tx, rev, key, "create")
+		var written time.Time
+		rev, written, err = scoped.nextRevision(ctx, tx, rev)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO kine_crdb_objects
-   (domain,key,value,create_revision,mod_revision,version,lease,expires_at)
-   VALUES ($1,$2,$3,$4,$4,1,$5,CASE WHEN $5::INT8>0 THEN now()+$5*INTERVAL '1 second' ELSE NULL END)`,
-			scoped.domain, []byte(key), value, rev, lease)
+		_, err = tx.Exec(ctx, `INSERT INTO rk_versions
+   (domain,key,value,create_revision,mod_revision,version,lease,expires_at,written_at)
+   VALUES ($1,$2,$3,$4,$4,1,$5,CASE WHEN $5::INT8>0 THEN now()+$5*INTERVAL '1 second' ELSE NULL END,$6)`, scoped.domain, []byte(key), value, rev, lease, written)
 		return err
 	})
 	if err == nil {
@@ -153,14 +140,18 @@ func (b *backend) Update(ctx context.Context, key string, value []byte, expected
 		if !updated {
 			return nil
 		}
-		rev, err = scoped.recordRevision(ctx, tx, rev, key, "update")
+		var written time.Time
+		rev, written, err = scoped.nextRevision(ctx, tx, rev)
 		if err != nil {
 			return err
 		}
-		kv, err = scanKV(tx.QueryRow(ctx, `UPDATE kine_crdb_objects
-   SET value=$3, mod_revision=$4, version=version+1, lease=$5,
-       expires_at=CASE WHEN $5::INT8>0 THEN now()+$5*INTERVAL '1 second' ELSE NULL END
-   WHERE domain=$1 AND key=$2 RETURNING `+columns, scoped.domain, []byte(key), value, rev, lease))
+		if err := scoped.closeVersion(ctx, tx, kv.ModRevision, rev, written); err != nil {
+			return err
+		}
+		kv, err = scanKV(tx.QueryRow(ctx, `INSERT INTO rk_versions
+        (domain,key,value,create_revision,mod_revision,version,lease,expires_at,previous_revision,written_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7::INT8>0 THEN now()+$7*INTERVAL '1 second' END,$8,$9)
+        RETURNING `+columns, scoped.domain, []byte(key), value, kv.CreateRevision, rev, kv.Version+1, lease, kv.ModRevision, written))
 		return err
 	})
 	if err != nil {
@@ -191,11 +182,20 @@ func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64
 		if !deleted {
 			return nil
 		}
-		rev, err = scoped.recordRevision(ctx, tx, rev, key, "delete")
+		var written time.Time
+		rev, written, err = scoped.nextRevision(ctx, tx, rev)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `DELETE FROM kine_crdb_objects WHERE domain=$1 AND key=$2`, scoped.domain, []byte(key))
+		if err := scoped.closeVersion(ctx, tx, previous.ModRevision, rev, written); err != nil {
+			return err
+		}
+		// A tombstone has an empty validity interval. Its predecessor holds
+		// the deleted value until the tombstone itself expires.
+		_, err = tx.Exec(ctx, `INSERT INTO rk_versions
+        (domain,key,value,create_revision,mod_revision,version,lease,previous_revision,written_at,until_revision,purge_at)
+        VALUES ($1,$2,''::BYTES,$3,$4,$5,$6,$7,$8,$4,$9)`,
+			scoped.domain, []byte(key), previous.CreateRevision, rev, previous.Version, previous.Lease, previous.ModRevision, written, written.Add(b.history))
 		return err
 	})
 	if err != nil {
@@ -207,62 +207,42 @@ func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64
 	return rev, previous, deleted, nil
 }
 
-// anchorTime must be called after the writing transaction has committed. The
-// hidden MVCC timestamp inside that transaction may still be provisional.
-func (b *backend) anchorTime(ctx context.Context, revision int64) (string, error) {
-	var timestamp string
-	err := b.pool.QueryRow(ctx, `SELECT crdb_internal_mvcc_timestamp::STRING FROM kine_crdb_anchors WHERE domain=$1 AND revision=$2`, b.domain, revision).Scan(&timestamp)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", server.ErrCompacted
-	}
-	if err != nil {
-		return "", translate(err)
-	}
-	if !hlcPattern.MatchString(timestamp) {
-		return "", errors.New("invalid database HLC timestamp")
-	}
-	return timestamp, nil
-}
-
-// snapshot returns a transaction pinned to exactly one resource revision. For
-// an idle resource the current state can be read now, even if its last mutation
-// predates the GC window. Later mutations map back to the exact anchor time.
+// Read the counter and version rows in one snapshot. Exact reads at the
+// current revision remain possible even after an idle period.
 func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64, error) {
 	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, 0, err
 	}
-	var current, compact int64
-	err = tx.QueryRow(ctx, `SELECT revision,compact_revision FROM kine_crdb_domains WHERE domain=$1`, b.domain).Scan(&current, &compact)
+	var current int64
+	err = tx.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1`, b.domain).Scan(&current)
+	if err == nil && requested > current {
+		err = server.ErrFutureRev
+	}
+	if err == nil && requested > 0 && requested < current {
+		err = b.checkHistory(ctx, tx, requested)
+	}
 	if err != nil {
 		_ = tx.Rollback(ctx)
-		return nil, 0, err
-	}
-	if requested > current {
-		_ = tx.Rollback(ctx)
-		return nil, current, server.ErrFutureRev
-	}
-	if requested <= 0 || requested == current {
-		return tx, current, nil
-	}
-	_ = tx.Rollback(ctx)
-	if requested <= compact {
-		return nil, current, server.ErrCompacted
-	}
-	timestamp, err := b.anchorTime(ctx, requested)
-	if err != nil {
 		return nil, current, err
-	}
-	// Timestamp interpolation is restricted to a decimal emitted by CockroachDB.
-	tx, err = b.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, current, err
-	}
-	if _, err = tx.Exec(ctx, `SET TRANSACTION AS OF SYSTEM TIME `+timestamp); err != nil {
-		_ = tx.Rollback(ctx)
-		return nil, current, translate(err)
 	}
 	return tx, current, nil
+}
+
+func (b *backend) checkHistory(ctx context.Context, tx pgx.Tx, rev int64) error {
+	// Revision 1 is the synthetic empty state. Its first successor records
+	// when that state ended.
+	lookup := rev
+	if lookup == 1 {
+		lookup = 2
+	}
+	var retained bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rk_versions WHERE domain=$1 AND mod_revision=$2
+ AND written_at > now() - $3::FLOAT8 * INTERVAL '1 second')`, b.domain, lookup, b.history.Seconds()).Scan(&retained)
+	if err == nil && !retained {
+		return server.ErrCompacted
+	}
+	return err
 }
 
 func (b *backend) scopedRange(ctx context.Context, key, end string) (*backend, error) {
@@ -284,6 +264,15 @@ func (b *backend) Get(ctx context.Context, key string, revision int64, keysOnly 
 	return rev, kvs[0], nil
 }
 
+func versionRange(key, end string, revision, current int64) (string, []any) {
+	where, args := rangeSQL(key, end)
+	if revision == 0 || revision == current {
+		return "until_revision IS NULL AND " + where, args
+	}
+	pos := len(args) + 2
+	return fmt.Sprintf("mod_revision <= $%d AND (until_revision IS NULL OR until_revision > $%d) AND ", pos, pos) + where, append(args, revision)
+}
+
 func rangeSQL(key, end string) (string, []any) {
 	if end == "" {
 		return "key=$2", []any{[]byte(key)}
@@ -301,20 +290,20 @@ func (b *backend) List(ctx context.Context, key, end string, limit, revision int
 		return current, nil, err
 	}
 	defer tx.Rollback(ctx)
-	where, args := rangeSQL(key, end)
+	where, args := versionRange(key, end, revision, current)
 	args = append([]any{b.domain}, args...)
 	cols := columns
 	if keysOnly {
 		cols = `key,''::BYTES,create_revision,mod_revision,version,lease`
 	}
-	query := `SELECT ` + cols + ` FROM kine_crdb_objects WHERE domain=$1 AND ` + where + ` ORDER BY key`
+	query := `SELECT ` + cols + ` FROM rk_versions WHERE domain=$1 AND ` + where + ` ORDER BY key`
 	if limit > 0 {
 		args = append(args, limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))
 	}
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
-		return current, nil, translate(err)
+		return current, nil, err
 	}
 	defer rows.Close()
 	var kvs []*server.KeyValue
@@ -325,7 +314,7 @@ func (b *backend) List(ctx context.Context, key, end string, limit, revision int
 		}
 		kvs = append(kvs, kv)
 	}
-	return current, kvs, translate(rows.Err())
+	return current, kvs, rows.Err()
 }
 
 func (b *backend) Count(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
@@ -338,16 +327,16 @@ func (b *backend) Count(ctx context.Context, key, end string, revision int64) (i
 		return current, 0, err
 	}
 	defer tx.Rollback(ctx)
-	where, args := rangeSQL(key, end)
+	where, args := versionRange(key, end, revision, current)
 	var count int64
-	err = tx.QueryRow(ctx, `SELECT count(*) FROM kine_crdb_objects WHERE domain=$1 AND `+where, append([]any{b.domain}, args...)...).Scan(&count)
-	return current, count, translate(err)
+	err = tx.QueryRow(ctx, `SELECT count(*) FROM rk_versions WHERE domain=$1 AND `+where, append([]any{b.domain}, args...)...).Scan(&count)
+	return current, count, err
 }
 
 func (b *backend) ListStream(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) server.ListResult {
 	kvc, errc := make(chan *server.KeyValue), make(chan error, 1)
 	fail := func(rev int64, err error) server.ListResult {
-		errc <- translate(err)
+		errc <- err
 		close(kvc)
 		close(errc)
 		return server.ListResult{KVc: kvc, Errorc: errc, CurrentRevision: rev}
@@ -360,13 +349,13 @@ func (b *backend) ListStream(ctx context.Context, key, end string, limit, revisi
 	if err != nil {
 		return fail(rev, err)
 	}
-	where, args := rangeSQL(key, end)
+	where, args := versionRange(key, end, revision, rev)
 	args = append([]any{b.domain}, args...)
 	cols := columns
 	if keysOnly {
 		cols = `key,''::BYTES,create_revision,mod_revision,version,lease`
 	}
-	query := `SELECT ` + cols + ` FROM kine_crdb_objects WHERE domain=$1 AND ` + where + ` ORDER BY key`
+	query := `SELECT ` + cols + ` FROM rk_versions WHERE domain=$1 AND ` + where + ` ORDER BY key`
 	if limit > 0 {
 		args = append(args, limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -395,7 +384,7 @@ func (b *backend) ListStream(ctx context.Context, key, end string, limit, revisi
 			}
 		}
 		if err := rows.Err(); err != nil {
-			errc <- translate(err)
+			errc <- err
 		}
 	}()
 	return server.ListResult{KVc: kvc, Errorc: errc, CurrentRevision: rev}

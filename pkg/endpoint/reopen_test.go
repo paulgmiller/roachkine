@@ -18,7 +18,7 @@ import (
 )
 
 // Use the original native binary to create the database through its public API.
-func TestReopenOriginalNativeDatabase(t *testing.T) {
+func TestRejectOriginalNativeDatabase(t *testing.T) {
 	old, dsn := os.Getenv("KINE_ORIGINAL_BINARY"), os.Getenv("KINE_COCKROACH_TEST_DSN")
 	if old == "" || dsn == "" {
 		t.Skip("set KINE_ORIGINAL_BINARY and KINE_COCKROACH_TEST_DSN")
@@ -63,7 +63,7 @@ func TestReopenOriginalNativeDatabase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	const key = "/registry/configmaps/default/old"
-	first, err := client(socket).Put(ctx, key, "original")
+	_, err = client(socket).Put(ctx, key, "original")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,24 +71,9 @@ func TestReopenOriginalNativeDatabase(t *testing.T) {
 	srvCtx, stopNew := context.WithCancel(ctx)
 	wg := new(sync.WaitGroup)
 	defer func() { stopNew(); wg.Wait() }()
-	e, err := endpoint.Listen(srvCtx, endpoint.Config{Endpoint: u.String(), Listener: "tcp://127.0.0.1:0", WaitGroup: wg, NotifyInterval: time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := client(e.Endpoints[0])
-	got, err := c.Get(ctx, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Kvs) != 1 || string(got.Kvs[0].Value) != "original" || got.Kvs[0].ModRevision != first.Header.Revision {
-		t.Fatalf("unexpected reopened data %v", got)
-	}
-	next, err := c.Put(ctx, key, "new")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if next.Header.Revision != first.Header.Revision+1 {
-		t.Fatalf("revision advanced from %d to %d", first.Header.Revision, next.Header.Revision)
+	_, err = endpoint.Listen(srvCtx, endpoint.Config{Endpoint: u.String(), WaitGroup: wg})
+	if err == nil || !strings.Contains(err.Error(), "fresh database") {
+		t.Fatalf("expected original schema rejection, got %v", err)
 	}
 }
 
