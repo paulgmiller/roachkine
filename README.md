@@ -2,52 +2,87 @@
 
 This branch serves the Kubernetes etcd v3 storage interface from explicit
 version rows in CockroachDB v26.2.x. Start it against a **fresh database**.
-The anchor-format native driver and this branch use incompatible schemas.
-The branch rejects an existing anchor database on startup. Use separate
-databases when comparing binaries.
+Use a separate database for each schema. Startup rejects both the anchor format
+and the earlier two-table version format with `rk_domains`.
 
 ```sh
 make build
 bin/roachkine --endpoint 'cockroach://user:password@host:26257/kubernetes?sslmode=verify-full'
 ```
 
-## CockroachDB tables
+## CockroachDB table
 
-| Table | What it stores |
-| --- | --- |
-| `rk_domains` | One row per revision domain holds its latest revision and write timestamp. A write locks and advances its domain’s counter in the same transaction as the key change. For example, pods across namespaces share a counter, while services have their own. |
-| `rk_versions` | One row per create, update, or delete, keyed by `(domain, mod_revision)`. A unique partial index finds the live row for a key. Historical lists use the revision interval from `mod_revision` (inclusive) to `until_revision` (exclusive). Watches read rows in revision order, including delete tombstones. |
+`rk_versions` stores creates, updates, and delete tombstones under the primary
+key `(domain, mod_revision)`. A domain is a resource prefix such as
+`/registry/pods`. All pods share one revision sequence across namespaces.
+A partial unique index finds the live version of a key. Historical lists use
+the interval from `mod_revision` (inclusive) to `until_revision` (exclusive).
 
-On `rk_versions`, `expires_at` tells the lease worker when to issue a revisioned delete for a live key. `purge_at` tells CockroachDB when it can discard a superseded version or tombstone. A live key can have a lease deadline while its `purge_at` stays null.
-
-Use the same `registry-prefix` on all instances serving a database. The driver creates these tables and indexes in [cockroach.go](pkg/cockroach/cockroach.go).
+Use the same `registry-prefix` on all instances serving a database.
+[Table and index definitions](pkg/cockroach/cockroach.go)
 
 ## How it works
 
-Each successful create, update or delete advances the resource counter in a
-serializable transaction. Updates close the previous row's validity interval
-and insert a new version. Deletes close the live row and insert a tombstone.
-A partial unique index holds live keys. Historical lists select the versions
-whose intervals contain the requested revision.
+A serializable write reads the newest row in the domain and inserts its
+successor. The first write uses revision 2. Concurrent writers can propose
+the same revision. A serialization conflict or a duplicate revision retries
+the entire transaction, including the key comparison.
 
-The old value becomes eligible for row-level TTL one hour after supersession.
-CockroachDB’s MVCC garbage collection window on `rk_versions` is fixed at two
-hours. Delete events have the same retention period. Live values have no
-history cleanup deadline. The TTL job runs hourly. Reads enforce the logical
-history window even when the physical TTL job has yet to run. The separate
-lease deadline on a live object still produces a revisioned delete event.
+An update or delete closes the old value’s interval and sets its `purge_at`
+one hour ahead. CockroachDB’s hourly row TTL job reclaims those rows. Separate
+from history retention, `expires_at` on a live key tells the lease worker when
+to issue a revisioned delete. The table’s MVCC garbage collection window is
+two hours.
+
+A delete tombstone has an empty validity interval and no row TTL. Once a minute,
+a worker deletes tombstones in batches of 1,000 when they are over an hour old
+and a higher committed revision exists in the same domain. If the last pod was
+deleted at revision 42, its value can expire while the tombstone stays. An
+empty list can still report 42 and a watch can resume at 43. Reads enforce the
+one-hour history window even if cleanup is delayed.
 
 Watches read contiguous pages ordered by resource revision and join each
 event to its predecessor for the previous value. Replay and live delivery use
 the same cursor. An idle watch polls every 50 ms. This removes changefeed
 decoding and replay handoff, at the cost of database work per idle watch.
 
+## One table versus the prefix counter
+
+Compared with the two-table TTL driver at `e1aeaa8`, the one-table driver
+removes prefix initialization and the counter write. Each successful mutation
+still reads the latest prefix revision before inserting. Cleanup now requires
+a partial index, a batched delete, and a rule that preserves the newest
+tombstone. Secondary indexes can still span multiple CockroachDB ranges.
+
+| Measure | Two tables | One table |
+| --- | ---: | ---: |
+| Production Go statements in `pkg/cockroach` | 522 | 532 |
+| Test statements | 268 | 316 |
+| Weighted `go-statement` score | 548.8 | 563.6 |
+| Median successful updates/s, one writer | 277 | 281 |
+| Median successful updates/s, eight writers | 343 | 289 |
+| Requests exhausting retries, eight writers | 0 / 2,880 | 2 / 2,880 |
+
+Run `go-statement diff e1aeaa8` to reproduce the statement comparison.
+The throughput figures are from three paired runs on one CockroachDB v26.2.7
+node. Each writer issued 120 conditional updates to its own pod in the same
+prefix. With eight writers the one-table median of the successful-request p95s
+was 28 ms versus 55 ms, despite lower total throughput and two requests
+exhausting the 20-retry limit. A preliminary eight-writer run also hit the
+limit. Multi-node placement and latency remain unmeasured.
+
+In three cleanup runs, each with 65 aged tombstones per prefix across 100
+prefixes, the worker removed 6,400 in about 0.76 seconds and preserved all 100
+latest revisions. A separate regression test covers an empty list, reopening the backend,
+watch resumption, and cleanup once a newer revision exists. For now the
+two-table driver is the simpler implementation overall.
+
 ## Comparison with the anchor implementation
 
 In three paired single-node runs, a writer updated 64 keys 1,024 times with
 1 KiB values while a second client repeatedly listed all 64 keys at current
 and historical revisions. CockroachDB reported about 2.33 KB of additional
-total KV bytes per update on this branch and 1.15 KB on the anchor baseline.
+total KV bytes per update on the earlier two-table TTL build and 1.15 KB on the anchor baseline.
 These figures include MVCC and index data before expiration. Current-list p95
 was higher with explicit versions in all three runs. The third pair overlapped
 other test activity and had substantially higher latency on both builds.

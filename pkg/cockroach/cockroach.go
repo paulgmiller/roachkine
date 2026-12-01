@@ -45,7 +45,6 @@ type store struct {
 	registry string
 	metrics  *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
-	domains  sync.Map
 }
 
 type backend struct {
@@ -162,15 +161,13 @@ func (s *store) setup(ctx context.Context) error {
 		return errors.New("experimental cockroach driver requires CockroachDB v26.2.x")
 	}
 	var legacy bool
-	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('kine') IS NOT NULL OR to_regclass('kine_crdb_settings') IS NOT NULL`).Scan(&legacy); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('kine') IS NOT NULL OR to_regclass('kine_crdb_settings') IS NOT NULL OR to_regclass('rk_domains') IS NOT NULL`).Scan(&legacy); err != nil {
 		return err
 	}
 	if legacy {
 		return errors.New("explicit versions require a fresh database; migration is not supported")
 	}
-	for _, stmt := range []string{
-		`CREATE TABLE IF NOT EXISTS rk_domains (domain STRING PRIMARY KEY, revision INT8 NOT NULL, written_at TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp())`,
-		`CREATE TABLE IF NOT EXISTS rk_versions (
+	_, err := s.pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS rk_versions (
             domain STRING NOT NULL, key BYTES NOT NULL, value BYTES NOT NULL,
             create_revision INT8 NOT NULL, mod_revision INT8 NOT NULL, version INT8 NOT NULL,
             lease INT8 NOT NULL, expires_at TIMESTAMPTZ, previous_revision INT8,
@@ -178,14 +175,13 @@ func (s *store) setup(ctx context.Context) error {
             PRIMARY KEY (domain, mod_revision),
             UNIQUE INDEX live_keys (domain,key) WHERE until_revision IS NULL,
             INDEX historical_keys (domain,key,mod_revision),
+            INDEX old_tombstones (written_at) WHERE until_revision = mod_revision,
             INDEX expiring_leases (expires_at) WHERE expires_at IS NOT NULL AND until_revision IS NULL
-        ) WITH (ttl_expiration_expression = 'purge_at', ttl_job_cron = '@hourly')`,
-	} {
-		if _, err := s.pool.Exec(ctx, stmt); err != nil {
-			return err
-		}
+        ) WITH (ttl_expiration_expression = 'purge_at', ttl_job_cron = '@hourly')`)
+	if err != nil {
+		return err
 	}
-	_, err := s.pool.Exec(ctx, fmt.Sprintf("ALTER TABLE rk_versions CONFIGURE ZONE USING gc.ttlseconds = %d", int64(mvccGCRetention/time.Second)))
+	_, err = s.pool.Exec(ctx, fmt.Sprintf("ALTER TABLE rk_versions CONFIGURE ZONE USING gc.ttlseconds = %d", int64(mvccGCRetention/time.Second)))
 	return err
 }
 
@@ -201,14 +197,15 @@ func (b *backend) Start(ctx context.Context) error {
 		return err
 	}
 	b.wg.Go(func() { b.runLeaseExpiry(ctx) })
+	b.wg.Go(func() { b.runTombstoneCleanup(ctx) })
 	return nil
 }
 
 // resource identifies the actual storage prefix, not API group/version names.
-// Aliases sharing a Kubernetes storage prefix consequently share a counter.
+// Aliases sharing a Kubernetes storage prefix consequently share a revision sequence.
 func (b *backend) resource(key, end string) (string, error) {
 	// K3s stores bootstrap records outside the Kubernetes registry. This
-	// reserved prefix has its own counter and never shares resource revisions.
+	// reserved prefix has its own revision sequence.
 	if strings.HasPrefix(key, "/bootstrap") {
 		if (end != "" && (end <= key || end > "/bootstraq")) || (b.domain != "" && b.domain != "@bootstrap") {
 			return "", server.ErrNotSupported
@@ -258,26 +255,12 @@ func (b *backend) resource(key, end string) (string, error) {
 	return domain, nil
 }
 
-func (b *backend) Scope(ctx context.Context, key, end string) (server.Backend, string, error) {
-	domain, err := b.resource(key, end)
+func (b *backend) Scope(_ context.Context, key, end string) (server.Backend, string, error) {
+	scoped, err := b.scopedRange(key, end)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := b.ensure(ctx, domain); err != nil {
-		return nil, "", err
-	}
-	return &backend{store: b.store, domain: domain}, domain, nil
-}
-
-func (b *backend) ensure(ctx context.Context, domain string) error {
-	if _, ok := b.domains.Load(domain); ok {
-		return nil
-	}
-	_, err := b.pool.Exec(ctx, `INSERT INTO rk_domains(domain,revision) VALUES ($1,1) ON CONFLICT DO NOTHING`, domain)
-	if err == nil {
-		b.domains.Store(domain, struct{}{})
-	}
-	return err
+	return scoped, scoped.domain, nil
 }
 
 func (b *backend) CurrentRevision(ctx context.Context) (int64, error) {
@@ -285,7 +268,7 @@ func (b *backend) CurrentRevision(ctx context.Context) (int64, error) {
 		return 0, nil
 	} // no synthetic global revision
 	var rev int64
-	err := b.pool.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1`, b.domain).Scan(&rev)
+	err := b.pool.QueryRow(ctx, currentRevisionSQL, b.domain).Scan(&rev)
 	return rev, err
 }
 

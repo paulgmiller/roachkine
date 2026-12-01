@@ -25,7 +25,12 @@ func (b *backend) retry(ctx context.Context, fn func(pgx.Tx) error) error {
 		}
 		_ = tx.Rollback(ctx)
 		var pe *pgconn.PgError
-		if !errors.As(err, &pe) || pe.Code != "40001" || attempt >= 20 {
+		if !errors.As(err, &pe) || attempt >= 20 {
+			return err
+		}
+		// Concurrent inserts at max(revision)+1 can also report a duplicate primary key.
+		revisionCollision := pe.Code == "23505" && pe.ConstraintName == "rk_versions_pkey"
+		if pe.Code != "40001" && !revisionCollision {
 			return err
 		}
 		b.metrics.WithLabelValues("transaction_retry").Inc()
@@ -58,25 +63,29 @@ func (b *backend) liveKey(ctx context.Context, tx pgx.Tx, key string) (*server.K
 	return current, err
 }
 
+const currentRevisionSQL = `SELECT coalesce(max(mod_revision), 1) FROM rk_versions WHERE domain=$1`
+
 func (b *backend) revisionInTx(ctx context.Context, tx pgx.Tx) (int64, error) {
 	var revision int64
-	err := tx.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1`, b.domain).Scan(&revision)
+	err := tx.QueryRow(ctx, currentRevisionSQL, b.domain).Scan(&revision)
 	return revision, err
 }
 
-// The counter update orders successful writes. Keep their timestamps monotonic
-// so a retained revision cannot depend on an already expired predecessor.
+// Concurrent writers can propose the same revision. The primary key admits
+// one of them. A retry reads the winning revision in a new transaction.
 func (b *backend) nextRevision(ctx context.Context, tx pgx.Tx) (int64, time.Time, error) {
-	var revision int64
+	var current int64
 	var written time.Time
-	err := tx.QueryRow(ctx, `UPDATE rk_domains
-		SET revision = revision + 1, written_at = greatest(written_at, statement_timestamp())
-		WHERE domain = $1 AND revision < $2 RETURNING revision, written_at`,
-		b.domain, int64(math.MaxInt64)).Scan(&revision, &written)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return math.MaxInt64, time.Time{}, errors.New("resource revision exhausted")
+	err := tx.QueryRow(ctx, `SELECT coalesce(max(mod_revision), 1), greatest(max(written_at), statement_timestamp())
+		FROM (SELECT mod_revision, written_at FROM rk_versions
+		      WHERE domain=$1 ORDER BY mod_revision DESC LIMIT 1) AS latest`, b.domain).Scan(&current, &written)
+	if err != nil {
+		return 0, time.Time{}, err
 	}
-	return revision, written, err
+	if current == math.MaxInt64 {
+		return current, time.Time{}, errors.New("resource revision exhausted")
+	}
+	return current + 1, written, nil
 }
 
 func (b *backend) closeVersion(ctx context.Context, tx pgx.Tx, previous, next int64, written time.Time) error {
@@ -87,7 +96,7 @@ func (b *backend) closeVersion(ctx context.Context, tx pgx.Tx, previous, next in
 
 func (b *backend) Create(ctx context.Context, key string, value []byte, lease int64) (int64, error) {
 	defer prometheus.NewTimer(b.latency.WithLabelValues("create")).ObserveDuration()
-	scoped, err := b.scopedRange(ctx, key, "")
+	scoped, err := b.scopedRange(key, "")
 	if err != nil {
 		return 0, err
 	}
@@ -132,7 +141,7 @@ func (b *backend) Create(ctx context.Context, key string, value []byte, lease in
 
 func (b *backend) Update(ctx context.Context, key string, value []byte, expected, lease int64) (int64, *server.KeyValue, bool, error) {
 	defer prometheus.NewTimer(b.latency.WithLabelValues("update")).ObserveDuration()
-	scoped, err := b.scopedRange(ctx, key, "")
+	scoped, err := b.scopedRange(key, "")
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -183,7 +192,7 @@ func (b *backend) Update(ctx context.Context, key string, value []byte, expected
 
 func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64, *server.KeyValue, bool, error) {
 	defer prometheus.NewTimer(b.latency.WithLabelValues("delete")).ObserveDuration()
-	scoped, err := b.scopedRange(ctx, key, "")
+	scoped, err := b.scopedRange(key, "")
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -210,11 +219,11 @@ func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64
 			return err
 		}
 		// A tombstone has an empty validity interval. Its predecessor holds
-		// the deleted value until the tombstone itself expires.
+		// the deleted value for the history window. Cleanup preserves the newest revision.
 		_, err = tx.Exec(ctx, `INSERT INTO rk_versions
-        (domain,key,value,create_revision,mod_revision,version,lease,previous_revision,written_at,until_revision,purge_at)
-        VALUES ($1,$2,''::BYTES,$3,$4,$5,$6,$7,$8,$4,$9)`,
-			scoped.domain, []byte(key), previous.CreateRevision, rev, previous.Version, previous.Lease, previous.ModRevision, written, written.Add(historyRetention))
+        (domain,key,value,create_revision,mod_revision,version,lease,previous_revision,written_at,until_revision)
+        VALUES ($1,$2,''::BYTES,$3,$4,$5,$6,$7,$8,$4)`,
+			scoped.domain, []byte(key), previous.CreateRevision, rev, previous.Version, previous.Lease, previous.ModRevision, written)
 		return err
 	})
 	if err != nil {
@@ -226,7 +235,7 @@ func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64
 	return rev, previous, deleted, nil
 }
 
-// Read the counter and version rows in one snapshot. Exact reads at the
+// Read the latest revision and the requested versions in one snapshot. Exact reads at the
 // current revision remain possible even after an idle period.
 func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64, error) {
 	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly})
@@ -258,12 +267,9 @@ func (b *backend) checkHistory(ctx context.Context, tx pgx.Tx, rev int64) error 
 	return err
 }
 
-func (b *backend) scopedRange(ctx context.Context, key, end string) (*backend, error) {
+func (b *backend) scopedRange(key, end string) (*backend, error) {
 	d, err := b.resource(key, end)
 	if err != nil {
-		return nil, err
-	}
-	if err := b.ensure(ctx, d); err != nil {
 		return nil, err
 	}
 	return &backend{store: b.store, domain: d}, nil
@@ -294,7 +300,7 @@ func rangeSQL(key, end string) (string, []any) {
 }
 
 func (b *backend) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
-	b, err := b.scopedRange(ctx, key, end)
+	b, err := b.scopedRange(key, end)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -331,7 +337,7 @@ func (b *backend) List(ctx context.Context, key, end string, limit, revision int
 }
 
 func (b *backend) Count(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
-	b, err := b.scopedRange(ctx, key, end)
+	b, err := b.scopedRange(key, end)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -354,7 +360,7 @@ func (b *backend) ListStream(ctx context.Context, key, end string, limit, revisi
 		close(errc)
 		return server.ListResult{KVc: kvc, Errorc: errc, CurrentRevision: rev}
 	}
-	b, err := b.scopedRange(ctx, key, end)
+	b, err := b.scopedRange(key, end)
 	if err != nil {
 		return fail(0, err)
 	}

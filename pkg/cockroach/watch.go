@@ -8,7 +8,7 @@ import (
 )
 
 // Read replay and live events with the same inclusive cursor. Each page has
-// its own consistent view of the counter, retention window and before-images.
+// its own consistent view of the latest revision, retention window and before-images.
 func (b *backend) watchPage(ctx context.Context, next int64) (server.EventBatch, error) {
 	tx, current, err := b.snapshot(ctx, 0)
 	if err != nil {

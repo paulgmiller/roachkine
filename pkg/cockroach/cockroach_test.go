@@ -209,10 +209,10 @@ func TestNativeRetentionAndTTL(t *testing.T) {
 	if err != nil || kv != nil {
 		t.Fatalf("TTL did not expire: %+v %v", kv, err)
 	}
-	// The predecessor and its delete event expire one hour after deletion.
+	// Row TTL retains the predecessor for an hour. The newest delete has no TTL.
 	var correctDeadlines bool
 	if err := b.pool.QueryRow(t.Context(), `SELECT
-		p.purge_at = d.written_at + INTERVAL '1 hour' AND p.purge_at = d.purge_at
+		p.purge_at = d.written_at + INTERVAL '1 hour' AND d.purge_at IS NULL
 		FROM rk_versions d JOIN rk_versions p ON p.domain=d.domain AND p.mod_revision=d.previous_revision
 		WHERE d.domain=$1 AND d.mod_revision=$2`, domain.domain, rev+1).Scan(&correctDeadlines); err != nil || !correctDeadlines {
 		t.Fatalf("lease delete retention deadlines: match=%v err=%v", correctDeadlines, err)
@@ -237,6 +237,64 @@ func TestNativeRetentionAndTTL(t *testing.T) {
 	}
 }
 
+func TestTombstoneCleanupAndWatchResume(t *testing.T) {
+	b, open := testBackend(t, "")
+	ctx := t.Context()
+	const prefix = "/registry/pods/"
+	const end = "/registry/pods0"
+	const key = prefix + "old"
+	if _, err := b.Create(ctx, key, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	deleted, _, ok, err := b.Delete(ctx, key, 0)
+	if err != nil || !ok {
+		t.Fatalf("delete: %v %v", ok, err)
+	}
+	// Simulate a quiet prefix after TTL has reclaimed every superseded value.
+	if _, err := b.pool.Exec(ctx, `UPDATE rk_versions SET written_at=written_at-INTERVAL '2 hours'
+		WHERE domain='/registry/pods'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.pool.Exec(ctx, `DELETE FROM rk_versions WHERE domain='/registry/pods' AND purge_at IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Create(ctx, "/registry/services/one", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := b.pruneTombstones(ctx); err != nil || n != 0 {
+		t.Fatalf("pruned tip: count=%d err=%v", n, err)
+	}
+	peer := open()
+	listRev, keys, err := peer.List(ctx, prefix, end, 0, 0, false)
+	if err != nil || len(keys) != 0 || listRev != deleted {
+		t.Fatalf("empty list after reopen: rev=%d keys=%v err=%v", listRev, keys, err)
+	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watch := scope(t, peer, "pods").Watch(watchCtx, listRev+1)
+	rev, err := b.Create(ctx, prefix+"new", nil, 0)
+	if err != nil || rev != listRev+1 {
+		t.Fatalf("next create: rev=%d err=%v", rev, err)
+	}
+	// A superseded tombstone inside the watch window still has to be replayable.
+	freshDelete, _, ok, err := b.Delete(ctx, prefix+"new", rev)
+	if err != nil || !ok {
+		t.Fatalf("fresh delete: %v %v", ok, err)
+	}
+	if _, err := b.Create(ctx, prefix+"other", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := b.pruneTombstones(ctx); err != nil || n != 1 {
+		t.Fatalf("pruning former tip: count=%d err=%v", n, err)
+	}
+	if e := nextEvent(t, watch); !e.Create || e.KV.ModRevision != rev {
+		t.Fatalf("watch after empty list: %+v", e)
+	}
+	if e := nextEvent(t, watch); !e.Delete || e.KV.ModRevision != freshDelete || e.PrevKV == nil {
+		t.Fatalf("fresh delete after sweep: %+v", e)
+	}
+}
+
 func TestNativeResourceLocksAndConcurrentCAS(t *testing.T) {
 	b, _ := testBackend(t, "")
 	ctx := t.Context()
@@ -251,14 +309,14 @@ func TestNativeResourceLocksAndConcurrentCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT revision FROM rk_domains WHERE domain='/registry/pods' FOR UPDATE`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT mod_revision FROM rk_versions WHERE domain='/registry/pods' AND mod_revision=2 FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
 	independentCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	_, err = b.Create(independentCtx, "/registry/deployments/default/a", []byte("independent"), 0)
 	cancel()
 	if err != nil {
-		t.Fatalf("pods counter lock blocked deployments: %v", err)
+		t.Fatalf("locked pod revision blocked deployments: %v", err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
