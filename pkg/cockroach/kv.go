@@ -78,7 +78,7 @@ func (b *backend) nextRevision(ctx context.Context, tx pgx.Tx, current int64) (i
 
 func (b *backend) closeVersion(ctx context.Context, tx pgx.Tx, previous, next int64, written time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE rk_versions SET until_revision=$3,purge_at=$4
- WHERE domain=$1 AND mod_revision=$2`, b.domain, previous, next, written.Add(b.history))
+ WHERE domain=$1 AND mod_revision=$2`, b.domain, previous, next, written.Add(historyRetention))
 	return err
 }
 
@@ -195,7 +195,7 @@ func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64
 		_, err = tx.Exec(ctx, `INSERT INTO rk_versions
         (domain,key,value,create_revision,mod_revision,version,lease,previous_revision,written_at,until_revision,purge_at)
         VALUES ($1,$2,''::BYTES,$3,$4,$5,$6,$7,$8,$4,$9)`,
-			scoped.domain, []byte(key), previous.CreateRevision, rev, previous.Version, previous.Lease, previous.ModRevision, written, written.Add(b.history))
+			scoped.domain, []byte(key), previous.CreateRevision, rev, previous.Version, previous.Lease, previous.ModRevision, written, written.Add(historyRetention))
 		return err
 	})
 	if err != nil {
@@ -233,7 +233,7 @@ func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64,
 func (b *backend) checkHistory(ctx context.Context, tx pgx.Tx, rev int64) error {
 	var retained bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rk_versions WHERE domain=$1 AND mod_revision=$2
- AND written_at > now() - $3::FLOAT8 * INTERVAL '1 second')`, b.domain, rev, b.history.Seconds()).Scan(&retained)
+ AND written_at > now() - $3::FLOAT8 * INTERVAL '1 second')`, b.domain, rev, historyRetention.Seconds()).Scan(&retained)
 	if err == nil && !retained {
 		return server.ErrCompacted
 	}

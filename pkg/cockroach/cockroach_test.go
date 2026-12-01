@@ -190,7 +190,7 @@ func TestNativeWatchReplayDeleteAndPeerWrites(t *testing.T) {
 }
 
 func TestNativeRetentionAndTTL(t *testing.T) {
-	b, _ := testBackend(t, "history-retention=2s&gc-retention=4s")
+	b, _ := testBackend(t, "")
 	key := "/registry/events/default/a"
 	rev, err := b.Create(t.Context(), key, []byte("leased"), 1)
 	if err != nil {
@@ -208,7 +208,19 @@ func TestNativeRetentionAndTTL(t *testing.T) {
 	if err != nil || kv != nil {
 		t.Fatalf("TTL did not expire: %+v %v", kv, err)
 	}
-	time.Sleep(2200 * time.Millisecond)
+	// The predecessor and its delete event expire one hour after deletion.
+	var correctDeadlines bool
+	if err := b.pool.QueryRow(t.Context(), `SELECT
+		p.purge_at = d.written_at + INTERVAL '1 hour' AND p.purge_at = d.purge_at
+		FROM rk_versions d JOIN rk_versions p ON p.domain=d.domain AND p.mod_revision=d.previous_revision
+		WHERE d.domain=$1 AND d.mod_revision=$2`, domain.domain, rev+1).Scan(&correctDeadlines); err != nil || !correctDeadlines {
+		t.Fatalf("lease delete retention deadlines: match=%v err=%v", correctDeadlines, err)
+	}
+	// Age the fixture past the fixed retention window without waiting an hour.
+	if _, err := b.pool.Exec(t.Context(), `UPDATE rk_versions SET written_at=written_at-INTERVAL '2 hours',
+		purge_at=purge_at-INTERVAL '2 hours' WHERE domain=$1`, domain.domain); err != nil {
+		t.Fatal(err)
+	}
 	_, _, err = b.Get(t.Context(), key, rev, false)
 	if !errors.Is(err, server.ErrCompacted) {
 		t.Fatalf("expired revision: %v", err)
@@ -297,14 +309,17 @@ func TestNativeRejectsLegacySQLLogDatabase(t *testing.T) {
 // Supersession starts the old value's retention window. The creation time
 // can be arbitrarily old when an idle resource is next modified.
 func TestRetainSupersededIdleValue(t *testing.T) {
-	b, _ := testBackend(t, "history-retention=2s")
+	b, _ := testBackend(t, "")
 	ctx := t.Context()
 	key := "/registry/pods/default/idle"
 	first, err := b.Create(ctx, key, []byte("idle"), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2100 * time.Millisecond)
+	if _, err := b.pool.Exec(ctx, `UPDATE rk_versions SET written_at=written_at-INTERVAL '2 hours'
+		WHERE domain='/registry/pods' AND mod_revision=$1`, first); err != nil {
+		t.Fatal(err)
+	}
 	next, _, ok, err := b.Update(ctx, key, []byte("new"), first, 0)
 	if err != nil || !ok {
 		t.Fatalf("update: %v %v", ok, err)

@@ -19,6 +19,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+// TODO: Make retention configurable consistently across instances sharing a database.
+const (
+	historyRetention = time.Hour
+	mvccGCRetention  = 2 * time.Hour
+)
+
 type Config struct {
 	Endpoint             string
 	BackendTLSConfig     tls.Config
@@ -37,8 +43,6 @@ type store struct {
 	wg       *sync.WaitGroup
 	ctx      context.Context
 	registry string
-	history  time.Duration
-	gc       time.Duration
 	metrics  *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
 	domains  sync.Map
@@ -70,15 +74,8 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *Config) (server.Backend, 
 	if !strings.HasPrefix(registry, "/") {
 		return nil, errors.New("registry-prefix must be an absolute prefix")
 	}
-	history, gc := time.Hour, 2*time.Hour
-	for key, dst := range map[string]*time.Duration{"history-retention": &history, "gc-retention": &gc} {
-		if v := q.Get(key); v != "" {
-			*dst, err = time.ParseDuration(v)
-			if err != nil || *dst < time.Second {
-				return nil, fmt.Errorf("%s must be a duration of at least 1s", key)
-			}
-		}
-		q.Del(key)
+	if q.Has("history-retention") || q.Has("gc-retention") {
+		return nil, errors.New("retention is fixed; remove history-retention and gc-retention from the endpoint")
 	}
 	q.Del("registry-prefix")
 	u.RawQuery = q.Encode()
@@ -112,7 +109,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *Config) (server.Backend, 
 		return nil, err
 	}
 	s := &store{pool: pool, wg: wg, ctx: ctx,
-		registry: strings.TrimRight(registry, "/"), history: history, gc: gc}
+		registry: strings.TrimRight(registry, "/")}
 	s.metrics = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kine_cockroach_events_total", Help: "Native CockroachDB driver operations and stream events."}, []string{"operation"})
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "kine_cockroach_operation_seconds", Help: "Native CockroachDB mutation latency including transaction retries.", Buckets: prometheus.DefBuckets}, []string{"operation"})
 	if err := s.setup(ctx); err != nil {
@@ -172,7 +169,6 @@ func (s *store) setup(ctx context.Context) error {
 		return errors.New("explicit versions require a fresh database; migration is not supported")
 	}
 	for _, stmt := range []string{
-		`CREATE TABLE IF NOT EXISTS rk_settings (id INT PRIMARY KEY CHECK (id=1), registry STRING NOT NULL, history_seconds FLOAT8 NOT NULL, gc_seconds FLOAT8 NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS rk_domains (domain STRING PRIMARY KEY, revision INT8 NOT NULL, written_at TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp())`,
 		`CREATE TABLE IF NOT EXISTS rk_versions (
             domain STRING NOT NULL, key BYTES NOT NULL, value BYTES NOT NULL,
@@ -189,18 +185,7 @@ func (s *store) setup(ctx context.Context) error {
 			return err
 		}
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO rk_settings VALUES (1,$1,$2,$3) ON CONFLICT DO NOTHING`, s.registry, s.history.Seconds(), s.gc.Seconds()); err != nil {
-		return err
-	}
-	var registry string
-	var history, gc float64
-	if err := s.pool.QueryRow(ctx, `SELECT registry,history_seconds,gc_seconds FROM rk_settings WHERE id=1`).Scan(&registry, &history, &gc); err != nil {
-		return err
-	}
-	if registry != s.registry || history != s.history.Seconds() || gc != s.gc.Seconds() {
-		return errors.New("cockroach instances sharing a database must use identical registry and retention settings")
-	}
-	_, err := s.pool.Exec(ctx, fmt.Sprintf("ALTER TABLE rk_versions CONFIGURE ZONE USING gc.ttlseconds = %d", int64(s.gc/time.Second)))
+	_, err := s.pool.Exec(ctx, fmt.Sprintf("ALTER TABLE rk_versions CONFIGURE ZONE USING gc.ttlseconds = %d", int64(mvccGCRetention/time.Second)))
 	return err
 }
 

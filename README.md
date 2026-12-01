@@ -11,6 +11,17 @@ make build
 bin/roachkine --endpoint 'cockroach://user:password@host:26257/kubernetes?sslmode=verify-full'
 ```
 
+## CockroachDB tables
+
+| Table | What it stores |
+| --- | --- |
+| `rk_domains` | One row per revision domain holds its latest revision and write timestamp. A write locks and advances its domain’s counter in the same transaction as the key change. For example, pods across namespaces share a counter, while services have their own. |
+| `rk_versions` | One row per create, update, or delete, keyed by `(domain, mod_revision)`. A unique partial index finds the live row for a key. Historical lists use the revision interval from `mod_revision` (inclusive) to `until_revision` (exclusive). Watches read rows in revision order, including delete tombstones. |
+
+On `rk_versions`, `expires_at` tells the lease worker when to issue a revisioned delete for a live key. `purge_at` tells CockroachDB when it can discard a superseded version or tombstone. A live key can have a lease deadline while its `purge_at` stays null.
+
+Use the same `registry-prefix` on all instances serving a database. The driver creates these tables and indexes in [cockroach.go](pkg/cockroach/cockroach.go).
+
 ## How it works
 
 Each successful create, update or delete advances the resource counter in a
@@ -19,8 +30,9 @@ and insert a new version. Deletes close the live row and insert a tombstone.
 A partial unique index holds live keys. Historical lists select the versions
 whose intervals contain the requested revision.
 
-The old value becomes eligible for row-level TTL one hour after supersession
-by default. Delete events have the same retention period. Live values have no
+The old value becomes eligible for row-level TTL one hour after supersession.
+CockroachDB’s MVCC garbage collection window on `rk_versions` is fixed at two
+hours. Delete events have the same retention period. Live values have no
 history cleanup deadline. The TTL job runs hourly. Reads enforce the logical
 history window even when the physical TTL job has yet to run. The separate
 lease deadline on a live object still produces a revisioned delete event.
@@ -40,7 +52,7 @@ These figures include MVCC and index data before expiration. Current-list p95
 was higher with explicit versions in all three runs. The third pair overlapped
 other test activity and had substantially higher latency on both builds.
 
-The production storage code has 567 fewer lines than the baseline.
+The benchmarked TTL implementation had 567 fewer production storage lines than the baseline.
 The simpler watch path is a readability win. The extra retained bytes and
 per-watch polling make this an experiment pending tests with many idle watchers
 and sustained churn across several retention windows.
