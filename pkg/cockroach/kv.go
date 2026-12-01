@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/paulgmiller/roachkine/pkg/server"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 var hlcPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
@@ -65,82 +67,144 @@ func scanKV(row scanner) (*server.KeyValue, error) {
 	return kv, err
 }
 
-func (b *backend) mutate(ctx context.Context, key string, value []byte, expected, lease int64, op string) (rev int64, kv *server.KeyValue, ok bool, err error) {
-	start := time.Now()
-	defer func() { b.latency.WithLabelValues(op).Observe(time.Since(start).Seconds()) }()
-	domain, err := b.resource(key, "")
-	if err != nil {
-		return 0, nil, false, err
+// Lock the resource counter before reading the object so the comparison and
+// the next revision are ordered with every other writer in this domain.
+func (b *backend) lockForWrite(ctx context.Context, tx pgx.Tx, key string) (int64, *server.KeyValue, error) {
+	var rev int64
+	if err := tx.QueryRow(ctx, `SELECT revision FROM kine_crdb_domains WHERE domain=$1 FOR UPDATE`, b.domain).Scan(&rev); err != nil {
+		return 0, nil, err
 	}
-	if err = b.ensure(ctx, domain); err != nil {
+	current, err := scanKV(tx.QueryRow(ctx, `SELECT `+columns+` FROM kine_crdb_objects WHERE domain=$1 AND key=$2`, b.domain, []byte(key)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return rev, nil, nil
+	}
+	return rev, current, err
+}
+
+// recordRevision advances the counter and creates the watch anchor in the
+// same transaction as the object write.
+func (b *backend) recordRevision(ctx context.Context, tx pgx.Tx, current int64, key, operation string) (int64, error) {
+	if current == math.MaxInt64 {
+		return current, errors.New("resource revision exhausted")
+	}
+	next := current + 1
+	if _, err := tx.Exec(ctx, `UPDATE kine_crdb_domains SET revision=$2 WHERE domain=$1`, b.domain, next); err != nil {
+		return next, err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO kine_crdb_anchors(domain,revision,key,operation) VALUES ($1,$2,$3,$4)`, b.domain, next, []byte(key), operation)
+	return next, err
+}
+
+func (b *backend) Create(ctx context.Context, key string, value []byte, lease int64) (int64, error) {
+	defer prometheus.NewTimer(b.latency.WithLabelValues("create")).ObserveDuration()
+	scoped, err := b.scopedRange(ctx, key, "")
+	if err != nil {
+		return 0, err
+	}
+	if value == nil {
+		value = []byte{}
+	}
+	var rev int64
+	err = b.retry(ctx, func(tx pgx.Tx) error {
+		var current *server.KeyValue
+		var err error
+		rev, current, err = scoped.lockForWrite(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if current != nil {
+			return server.ErrKeyExists
+		}
+		rev, err = scoped.recordRevision(ctx, tx, rev, key, "create")
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO kine_crdb_objects
+   (domain,key,value,create_revision,mod_revision,version,lease,expires_at)
+   VALUES ($1,$2,$3,$4,$4,1,$5,CASE WHEN $5::INT8>0 THEN now()+$5*INTERVAL '1 second' ELSE NULL END)`,
+			scoped.domain, []byte(key), value, rev, lease)
+		return err
+	})
+	if err == nil {
+		b.metrics.WithLabelValues("create").Inc()
+	}
+	return rev, err
+}
+
+func (b *backend) Update(ctx context.Context, key string, value []byte, expected, lease int64) (int64, *server.KeyValue, bool, error) {
+	defer prometheus.NewTimer(b.latency.WithLabelValues("update")).ObserveDuration()
+	scoped, err := b.scopedRange(ctx, key, "")
+	if err != nil {
 		return 0, nil, false, err
 	}
 	if value == nil {
 		value = []byte{}
 	}
+	var rev int64
+	var kv *server.KeyValue
+	var updated bool
 	err = b.retry(ctx, func(tx pgx.Tx) error {
-		ok, kv = false, nil
-		if err := tx.QueryRow(ctx, `SELECT revision FROM kine_crdb_domains WHERE domain=$1 FOR UPDATE`, domain).Scan(&rev); err != nil {
-			return err
-		}
-		old, err := scanKV(tx.QueryRow(ctx, `SELECT `+columns+` FROM kine_crdb_objects WHERE domain=$1 AND key=$2`, domain, []byte(key)))
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		exists := err == nil
-		if op == "create" && exists {
-			return server.ErrKeyExists
-		}
-		if op != "create" && (!exists || (expected != 0 && old.ModRevision != expected) || (op == "update" && old.ModRevision != expected)) {
-			if exists {
-				kv = old
-			}
-			return nil
-		}
-		if rev == int64(^uint64(0)>>1) {
-			return errors.New("resource revision exhausted")
-		}
-		rev++
-		if _, err := tx.Exec(ctx, `UPDATE kine_crdb_domains SET revision=$2 WHERE domain=$1`, domain, rev); err != nil {
-			return err
-		}
-		if op == "delete" {
-			kv = old
-			_, err = tx.Exec(ctx, `DELETE FROM kine_crdb_objects WHERE domain=$1 AND key=$2`, domain, []byte(key))
-		} else {
-			create, version := rev, int64(1)
-			if exists {
-				create, version = old.CreateRevision, old.Version+1
-			}
-			_, err = tx.Exec(ctx, `UPSERT INTO kine_crdb_objects(domain,key,value,create_revision,mod_revision,version,lease,expires_at)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7::INT8>0 THEN now()+$7*INTERVAL '1 second' ELSE NULL END)`, domain, []byte(key), value, create, rev, version, lease)
-			kv = &server.KeyValue{Key: key, Value: value, CreateRevision: create, ModRevision: rev, Version: version, Lease: lease}
-		}
+		var err error
+		rev, kv, err = scoped.lockForWrite(ctx, tx, key)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO kine_crdb_anchors(domain,revision,key,operation) VALUES ($1,$2,$3,$4)`, domain, rev, []byte(key), op)
-		ok = err == nil
+		updated = kv != nil && kv.ModRevision == expected
+		if !updated {
+			return nil
+		}
+		rev, err = scoped.recordRevision(ctx, tx, rev, key, "update")
+		if err != nil {
+			return err
+		}
+		kv, err = scanKV(tx.QueryRow(ctx, `UPDATE kine_crdb_objects
+   SET value=$3, mod_revision=$4, version=version+1, lease=$5,
+       expires_at=CASE WHEN $5::INT8>0 THEN now()+$5*INTERVAL '1 second' ELSE NULL END
+   WHERE domain=$1 AND key=$2 RETURNING `+columns, scoped.domain, []byte(key), value, rev, lease))
 		return err
 	})
 	if err != nil {
 		return rev, nil, false, err
 	}
-	if ok {
-		b.metrics.WithLabelValues(op).Inc()
+	if updated {
+		b.metrics.WithLabelValues("update").Inc()
 	}
-	return rev, kv, ok, nil
+	return rev, kv, updated, nil
 }
 
-func (b *backend) Create(ctx context.Context, key string, value []byte, lease int64) (int64, error) {
-	rev, _, _, err := b.mutate(ctx, key, value, 0, lease, "create")
-	return rev, err
-}
-func (b *backend) Update(ctx context.Context, key string, value []byte, revision, lease int64) (int64, *server.KeyValue, bool, error) {
-	return b.mutate(ctx, key, value, revision, lease, "update")
-}
-func (b *backend) Delete(ctx context.Context, key string, revision int64) (int64, *server.KeyValue, bool, error) {
-	return b.mutate(ctx, key, nil, revision, 0, "delete")
+func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64, *server.KeyValue, bool, error) {
+	defer prometheus.NewTimer(b.latency.WithLabelValues("delete")).ObserveDuration()
+	scoped, err := b.scopedRange(ctx, key, "")
+	if err != nil {
+		return 0, nil, false, err
+	}
+	var rev int64
+	var previous *server.KeyValue
+	var deleted bool
+	err = b.retry(ctx, func(tx pgx.Tx) error {
+		var err error
+		rev, previous, err = scoped.lockForWrite(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		deleted = previous != nil && (expected == 0 || previous.ModRevision == expected)
+		if !deleted {
+			return nil
+		}
+		rev, err = scoped.recordRevision(ctx, tx, rev, key, "delete")
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM kine_crdb_objects WHERE domain=$1 AND key=$2`, scoped.domain, []byte(key))
+		return err
+	})
+	if err != nil {
+		return rev, nil, false, err
+	}
+	if deleted {
+		b.metrics.WithLabelValues("delete").Inc()
+	}
+	return rev, previous, deleted, nil
 }
 
 // anchorTime must be called after the writing transaction has committed. The
@@ -201,7 +265,7 @@ func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64,
 	return tx, current, nil
 }
 
-func (b *backend) readScope(ctx context.Context, key, end string) (*backend, error) {
+func (b *backend) scopedRange(ctx context.Context, key, end string) (*backend, error) {
 	d, err := b.resource(key, end)
 	if err != nil {
 		return nil, err
@@ -228,7 +292,7 @@ func rangeSQL(key, end string) (string, []any) {
 }
 
 func (b *backend) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
-	b, err := b.readScope(ctx, key, end)
+	b, err := b.scopedRange(ctx, key, end)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -265,7 +329,7 @@ func (b *backend) List(ctx context.Context, key, end string, limit, revision int
 }
 
 func (b *backend) Count(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
-	b, err := b.readScope(ctx, key, end)
+	b, err := b.scopedRange(ctx, key, end)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -288,7 +352,7 @@ func (b *backend) ListStream(ctx context.Context, key, end string, limit, revisi
 		close(errc)
 		return server.ListResult{KVc: kvc, Errorc: errc, CurrentRevision: rev}
 	}
-	b, err := b.readScope(ctx, key, end)
+	b, err := b.scopedRange(ctx, key, end)
 	if err != nil {
 		return fail(0, err)
 	}

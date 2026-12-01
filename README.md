@@ -164,6 +164,29 @@ cannot invalidate unrelated caches. Leases use persisted expiration deadlines
 and compare-and-swap deletes, including after restart; expiration is checked
 every second in batches of up to 1,000 keys.
 
+### API-server watch-cache memory to measure
+
+RoachKine reports a global compaction revision of zero because each resource
+has its own revision sequence. The API server skips snapshot pruning based on
+that marker. Kubernetes 1.35 also prunes historical list snapshots when the
+per-resource watch-event buffer fills, using its oldest retained event as the
+cutoff. A quiet resource can therefore retain snapshots after a burst. The
+open question is how much API-server heap those snapshots retain and for how
+long. [Kubernetes 1.35.4 watch-cache eviction](https://github.com/kubernetes/apiserver/blob/v0.35.4/pkg/storage/cacher/watch_cache.go#L297-L359)
+
+For a K3s 1.35 comparison, run the same workload with the defaults and then
+with `--kube-apiserver-arg=feature-gates=ListFromCacheSnapshot=false`. This
+disables historical list snapshots while preserving watch caching. To measure
+the cost of bypassing the whole watch cache, use
+`--kube-apiserver-arg=watch-cache=false` in a separate run. Apply the setting
+to each K3s server. [K3s server flags](https://docs.k3s.io/cli/server#customized-flags-for-kubernetes-processes)
+
+Hold the live object count and watcher count steady, repeatedly update the same
+objects, then stop writes. Compare live heap after garbage collection during
+churn and after the quiet period, LIST latency, and RoachKine read and watch
+load. The existing K3s smoke test used the defaults. These memory and load
+comparisons remain open.
+
 ## Verification
 
 Run `go test ./...` for the default suite. Set `KINE_COCKROACH_TEST_DSN` to a PostgreSQL connection URL for a disposable CockroachDB v26.2.x cluster with rangefeeds enabled to run the native database tests with `go test -race ./pkg/cockroach ./pkg/endpoint`. Set `KINE_ORIGINAL_BINARY` to the pre-fork native executable to include the database reopen check.
