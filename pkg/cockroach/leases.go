@@ -9,6 +9,8 @@ import (
 )
 
 // Lease expiry is a logical delete. Watchers need its revision and previous value.
+// TODO: Investigate using CockroachDB row TTL to drive lease expiry while
+// atomically recording the delete revision and retaining the previous value for watches.
 func (b *backend) runLeaseExpiry(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()

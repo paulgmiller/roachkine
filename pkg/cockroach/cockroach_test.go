@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,6 +290,54 @@ func TestNativeResourceLocksAndConcurrentCAS(t *testing.T) {
 	current, err := scope(t, b, "pods").CurrentRevision(ctx)
 	if err != nil || wins != 1 || current != rev+1 {
 		t.Fatalf("concurrent CAS: wins=%d current=%d err=%v", wins, current, err)
+	}
+}
+
+func TestConcurrentCreateAndFailedComparisons(t *testing.T) {
+	b, open := testBackend(t, "")
+	peer := open()
+	ctx := t.Context()
+	const key = "/registry/pods/default/contended"
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var winners atomic.Int32
+	writers := []*backend{b, peer}
+	for i := range 12 {
+		writer := writers[i%len(writers)]
+		wg.Go(func() {
+			<-start
+			rev, err := writer.Create(ctx, key, []byte("first"), 0)
+			switch {
+			case err == nil:
+				winners.Add(1)
+			case !errors.Is(err, server.ErrKeyExists):
+				t.Errorf("create: %v", err)
+			}
+			if rev != 2 {
+				t.Errorf("create revision: got %d, want 2", rev)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if winners.Load() != 1 {
+		t.Fatalf("successful creates: got %d, want 1", winners.Load())
+	}
+	rev, err := peer.Create(ctx, key+"-other", nil, 0)
+	if err != nil || rev != 3 {
+		t.Fatalf("next create: rev=%d err=%v", rev, err)
+	}
+	if got, err := b.Create(ctx, key, nil, 0); !errors.Is(err, server.ErrKeyExists) || got != rev {
+		t.Fatalf("duplicate create: rev=%d err=%v", got, err)
+	}
+	if got, kv, ok, err := b.Update(ctx, key, nil, rev, 0); err != nil || ok || got != rev || kv == nil || kv.ModRevision != 2 {
+		t.Fatalf("stale update: rev=%d kv=%+v ok=%v err=%v", got, kv, ok, err)
+	}
+	if got, kv, ok, err := peer.Delete(ctx, key, rev); err != nil || ok || got != rev || kv == nil || kv.ModRevision != 2 {
+		t.Fatalf("stale delete: rev=%d kv=%+v ok=%v err=%v", got, kv, ok, err)
+	}
+	if got, _, ok, err := b.Delete(ctx, key, 2); err != nil || !ok || got != rev+1 {
+		t.Fatalf("delete after failed comparisons: rev=%d ok=%v err=%v", got, ok, err)
 	}
 }
 

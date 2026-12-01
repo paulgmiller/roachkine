@@ -50,30 +50,33 @@ func scanKV(row scanner) (*server.KeyValue, error) {
 	return kv, err
 }
 
-// Lock the resource counter before reading the object so the comparison and
-// the next revision are ordered with every other writer in this domain.
-func (b *backend) lockForWrite(ctx context.Context, tx pgx.Tx, key string) (int64, *server.KeyValue, error) {
-	var rev int64
-	if err := tx.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1 FOR UPDATE`, b.domain).Scan(&rev); err != nil {
-		return 0, nil, err
-	}
+func (b *backend) liveKey(ctx context.Context, tx pgx.Tx, key string) (*server.KeyValue, error) {
 	current, err := scanKV(tx.QueryRow(ctx, `SELECT `+columns+` FROM rk_versions WHERE domain=$1 AND key=$2 AND until_revision IS NULL`, b.domain, []byte(key)))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rev, nil, nil
+		return nil, nil
 	}
-	return rev, current, err
+	return current, err
 }
 
-// Keep write times monotonic within the domain so that a retained revision
-// can never depend on a predecessor that is already eligible for TTL.
-func (b *backend) nextRevision(ctx context.Context, tx pgx.Tx, current int64) (int64, time.Time, error) {
-	if current == math.MaxInt64 {
-		return current, time.Time{}, errors.New("resource revision exhausted")
-	}
+func (b *backend) revisionInTx(ctx context.Context, tx pgx.Tx) (int64, error) {
+	var revision int64
+	err := tx.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1`, b.domain).Scan(&revision)
+	return revision, err
+}
+
+// The counter update orders successful writes. Keep their timestamps monotonic
+// so a retained revision cannot depend on an already expired predecessor.
+func (b *backend) nextRevision(ctx context.Context, tx pgx.Tx) (int64, time.Time, error) {
+	var revision int64
 	var written time.Time
-	err := tx.QueryRow(ctx, `UPDATE rk_domains SET revision=revision+1, written_at=greatest(written_at,statement_timestamp())
- WHERE domain=$1 RETURNING written_at`, b.domain).Scan(&written)
-	return current + 1, written, err
+	err := tx.QueryRow(ctx, `UPDATE rk_domains
+		SET revision = revision + 1, written_at = greatest(written_at, statement_timestamp())
+		WHERE domain = $1 AND revision < $2 RETURNING revision, written_at`,
+		b.domain, int64(math.MaxInt64)).Scan(&revision, &written)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return math.MaxInt64, time.Time{}, errors.New("resource revision exhausted")
+	}
+	return revision, written, err
 }
 
 func (b *backend) closeVersion(ctx context.Context, tx pgx.Tx, previous, next int64, written time.Time) error {
@@ -93,23 +96,32 @@ func (b *backend) Create(ctx context.Context, key string, value []byte, lease in
 	}
 	var rev int64
 	err = b.retry(ctx, func(tx pgx.Tx) error {
-		var current *server.KeyValue
-		var err error
-		rev, current, err = scoped.lockForWrite(ctx, tx, key)
+		current, err := scoped.liveKey(ctx, tx, key)
 		if err != nil {
 			return err
 		}
 		if current != nil {
+			// The etcd handler turns ErrKeyExists into a TxnResponse with Succeeded=false.
+			// Its header needs the prefix revision from the same snapshot as the comparison.
+			rev, err = scoped.revisionInTx(ctx, tx)
+			if err != nil {
+				return err
+			}
 			return server.ErrKeyExists
 		}
 		var written time.Time
-		rev, written, err = scoped.nextRevision(ctx, tx, rev)
+		rev, written, err = scoped.nextRevision(ctx, tx)
 		if err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO rk_versions
-   (domain,key,value,create_revision,mod_revision,version,lease,expires_at,written_at)
-   VALUES ($1,$2,$3,$4,$4,1,$5,CASE WHEN $5::INT8>0 THEN now()+$5*INTERVAL '1 second' ELSE NULL END,$6)`, scoped.domain, []byte(key), value, rev, lease, written)
+			(domain, key, value, create_revision, mod_revision, version, lease, written_at, expires_at)
+			VALUES (@domain, @key, @value, @rev, @rev, 1, @leaseSeconds, @written,
+				CASE WHEN @leaseSeconds > 0 THEN now() + @leaseSeconds * INTERVAL '1 second' END)`,
+			pgx.NamedArgs{
+				"domain": scoped.domain, "key": []byte(key), "value": value,
+				"rev": rev, "leaseSeconds": lease, "written": written,
+			})
 		return err
 	})
 	if err == nil {
@@ -132,16 +144,17 @@ func (b *backend) Update(ctx context.Context, key string, value []byte, expected
 	var updated bool
 	err = b.retry(ctx, func(tx pgx.Tx) error {
 		var err error
-		rev, kv, err = scoped.lockForWrite(ctx, tx, key)
+		kv, err = scoped.liveKey(ctx, tx, key)
 		if err != nil {
 			return err
 		}
 		updated = kv != nil && kv.ModRevision == expected
 		if !updated {
-			return nil
+			rev, err = scoped.revisionInTx(ctx, tx)
+			return err
 		}
 		var written time.Time
-		rev, written, err = scoped.nextRevision(ctx, tx, rev)
+		rev, written, err = scoped.nextRevision(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -149,9 +162,14 @@ func (b *backend) Update(ctx context.Context, key string, value []byte, expected
 			return err
 		}
 		kv, err = scanKV(tx.QueryRow(ctx, `INSERT INTO rk_versions
-        (domain,key,value,create_revision,mod_revision,version,lease,expires_at,previous_revision,written_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7::INT8>0 THEN now()+$7*INTERVAL '1 second' END,$8,$9)
-        RETURNING `+columns, scoped.domain, []byte(key), value, kv.CreateRevision, rev, kv.Version+1, lease, kv.ModRevision, written))
+			(domain, key, value, create_revision, mod_revision, version, previous_revision, lease, written_at, expires_at)
+			VALUES (@domain, @key, @value, @created, @rev, @version, @previous, @leaseSeconds, @written,
+				CASE WHEN @leaseSeconds > 0 THEN now() + @leaseSeconds * INTERVAL '1 second' END)
+			RETURNING `+columns, pgx.NamedArgs{
+			"domain": scoped.domain, "key": []byte(key), "value": value,
+			"created": kv.CreateRevision, "rev": rev, "version": kv.Version + 1,
+			"previous": kv.ModRevision, "leaseSeconds": lease, "written": written,
+		}))
 		return err
 	})
 	if err != nil {
@@ -174,16 +192,17 @@ func (b *backend) Delete(ctx context.Context, key string, expected int64) (int64
 	var deleted bool
 	err = b.retry(ctx, func(tx pgx.Tx) error {
 		var err error
-		rev, previous, err = scoped.lockForWrite(ctx, tx, key)
+		previous, err = scoped.liveKey(ctx, tx, key)
 		if err != nil {
 			return err
 		}
 		deleted = previous != nil && (expected == 0 || previous.ModRevision == expected)
 		if !deleted {
-			return nil
+			rev, err = scoped.revisionInTx(ctx, tx)
+			return err
 		}
 		var written time.Time
-		rev, written, err = scoped.nextRevision(ctx, tx, rev)
+		rev, written, err = scoped.nextRevision(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -214,8 +233,7 @@ func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64,
 	if err != nil {
 		return nil, 0, err
 	}
-	var current int64
-	err = tx.QueryRow(ctx, `SELECT revision FROM rk_domains WHERE domain=$1`, b.domain).Scan(&current)
+	current, err := b.revisionInTx(ctx, tx)
 	if err == nil && requested > current {
 		err = server.ErrFutureRev
 	}
