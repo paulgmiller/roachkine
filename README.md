@@ -40,7 +40,7 @@ These figures include MVCC and index data before expiration. Current-list p95
 was higher with explicit versions in all three runs. The third pair overlapped
 other test activity and had substantially higher latency on both builds.
 
-The three production storage files have 567 fewer lines than the baseline.
+The production storage code has 567 fewer lines than the baseline.
 The simpler watch path is a readability win. The extra retained bytes and
 per-watch polling make this an experiment pending tests with many idle watchers
 and sustained churn across several retention windows.

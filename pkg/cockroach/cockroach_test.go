@@ -196,17 +196,14 @@ func TestNativeRetentionAndTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		_, kv, err := b.Get(t.Context(), key, 0, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if kv == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	domain := scope(t, b, "events")
+	event := nextEvent(t, domain.Watch(ctx, rev+1))
+	if !event.Delete || event.KV.ModRevision != rev+1 || event.PrevKV == nil || string(event.PrevKV.Value) != "leased" {
+		t.Fatalf("lease expiry delete event: %+v", event)
 	}
+	cancel()
 	_, kv, err := b.Get(t.Context(), key, 0, false)
 	if err != nil || kv != nil {
 		t.Fatalf("TTL did not expire: %+v %v", kv, err)
@@ -218,7 +215,6 @@ func TestNativeRetentionAndTTL(t *testing.T) {
 	}
 	// Even after the last mutation ages out, reading the current resource
 	// revision must remain possible for list pagination and watch startup.
-	domain := scope(t, b, "events")
 	current, err := domain.CurrentRevision(t.Context())
 	if err != nil {
 		t.Fatal(err)

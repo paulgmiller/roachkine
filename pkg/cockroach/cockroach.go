@@ -17,7 +17,6 @@ import (
 	"github.com/paulgmiller/roachkine/pkg/server"
 	"github.com/paulgmiller/roachkine/pkg/tls"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/sirupsen/logrus"
 )
 
 type Config struct {
@@ -216,7 +215,7 @@ func (b *backend) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	b.wg.Go(func() { b.maintenance(ctx) })
+	b.wg.Go(func() { b.runLeaseExpiry(ctx) })
 	return nil
 }
 
@@ -311,51 +310,4 @@ func (b *backend) DbSize(ctx context.Context) (int64, error) {
 	var size int64
 	err := b.pool.QueryRow(ctx, `SELECT COALESCE(sum(range_size),0)::INT8 FROM [SHOW RANGES FROM TABLE rk_versions WITH DETAILS]`).Scan(&size)
 	return size, err
-}
-
-func (b *backend) maintenance(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		if err := b.expire(ctx); err != nil && ctx.Err() == nil {
-			logrus.Warnf("cockroach TTL: %v", err)
-		}
-
-	}
-}
-
-func (b *backend) expire(ctx context.Context) error {
-	rows, err := b.pool.Query(ctx, `SELECT key,mod_revision FROM rk_versions WHERE until_revision IS NULL AND expires_at <= now() LIMIT 1000`)
-	if err != nil {
-		return err
-	}
-	type item struct {
-		key string
-		rev int64
-	}
-	var items []item
-	for rows.Next() {
-		var key []byte
-		var rev int64
-		if err := rows.Scan(&key, &rev); err != nil {
-			rows.Close()
-			return err
-		}
-		items = append(items, item{string(key), rev})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, i := range items {
-		if _, _, _, err := b.Delete(ctx, i.key, i.rev); err != nil {
-			return err
-		}
-	}
-	return nil
 }
