@@ -297,3 +297,28 @@ func TestNativeRejectsLegacySQLLogDatabase(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Supersession starts the old value's retention window. The creation time
+// can be arbitrarily old when an idle resource is next modified.
+func TestRetainSupersededIdleValue(t *testing.T) {
+	b, _ := testBackend(t, "history-retention=2s")
+	ctx := t.Context()
+	key := "/registry/pods/default/idle"
+	first, err := b.Create(ctx, key, []byte("idle"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2100 * time.Millisecond)
+	next, _, ok, err := b.Update(ctx, key, []byte("new"), first, 0)
+	if err != nil || !ok {
+		t.Fatalf("update: %v %v", ok, err)
+	}
+	_, kv, err := b.Get(ctx, key, first, false)
+	if err != nil || kv == nil || string(kv.Value) != "idle" {
+		t.Fatalf("previous state: %+v %v", kv, err)
+	}
+	event := nextEvent(t, scope(t, b, "pods").Watch(ctx, next))
+	if event.PrevKV == nil || string(event.PrevKV.Value) != "idle" {
+		t.Fatalf("missing before-image: %+v", event)
+	}
+}

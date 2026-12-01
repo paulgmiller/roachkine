@@ -81,9 +81,6 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *Config) (server.Backend, 
 		}
 		q.Del(key)
 	}
-	if gc < 2*history {
-		return nil, errors.New("gc-retention must be at least twice history-retention")
-	}
 	q.Del("registry-prefix")
 	u.RawQuery = q.Encode()
 	pc, err := pgxpool.ParseConfig(u.String())

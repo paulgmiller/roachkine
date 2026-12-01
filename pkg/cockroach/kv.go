@@ -220,7 +220,8 @@ func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64,
 		err = server.ErrFutureRev
 	}
 	if err == nil && requested > 0 && requested < current {
-		err = b.checkHistory(ctx, tx, requested)
+		// State at R is valid until R+1 supersedes it.
+		err = b.checkHistory(ctx, tx, requested+1)
 	}
 	if err != nil {
 		_ = tx.Rollback(ctx)
@@ -230,15 +231,9 @@ func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64,
 }
 
 func (b *backend) checkHistory(ctx context.Context, tx pgx.Tx, rev int64) error {
-	// Revision 1 is the synthetic empty state. Its first successor records
-	// when that state ended.
-	lookup := rev
-	if lookup == 1 {
-		lookup = 2
-	}
 	var retained bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rk_versions WHERE domain=$1 AND mod_revision=$2
- AND written_at > now() - $3::FLOAT8 * INTERVAL '1 second')`, b.domain, lookup, b.history.Seconds()).Scan(&retained)
+ AND written_at > now() - $3::FLOAT8 * INTERVAL '1 second')`, b.domain, rev, b.history.Seconds()).Scan(&retained)
 	if err == nil && !retained {
 		return server.ErrCompacted
 	}
