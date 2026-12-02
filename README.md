@@ -63,19 +63,42 @@ tombstone. Secondary indexes can still span multiple CockroachDB ranges.
 | Median successful updates/s, eight writers | 343 | 289 |
 | Requests exhausting retries, eight writers | 0 / 2,880 | 2 / 2,880 |
 
-Run `go-statement diff e1aeaa8` to reproduce the statement comparison.
+Of the ten additional production statements, the tombstone worker accounts
+for seventeen (two for the delete and fifteen for scheduling and draining
+batches). Setup and scoping in `cockroach.go` remove nine, and `kv.go` adds
+two net. The create, update, and delete methods have the same statement counts.
+Run `go-statement diff e1aeaa8` to reproduce the package comparison.
 The throughput figures are from three paired runs on one CockroachDB v26.2.7
 node. Each writer issued 120 conditional updates to its own pod in the same
 prefix. With eight writers the one-table median of the successful-request p95s
 was 28 ms versus 55 ms, despite lower total throughput and two requests
 exhausting the 20-retry limit. A preliminary eight-writer run also hit the
-limit. Multi-node placement and latency remain unmeasured.
+limit.
+
+A second eight-writer comparison used three CockroachDB processes on one host.
+All ranges had three voting replicas. The SQL gateway and version range
+leaseholder were on node 1. The two-table counter range held its lease on
+either node 1 or node 3. Placement was checked before and after each trial.
+The trials used the same workload as above and rotated the order of the three
+layouts. Throughput is the median of three runs. Retry exhaustion is the
+total across 2,880 attempted writes per layout.
+
+| Leaseholder placement | Successful updates/s | Requests exhausting retries |
+| --- | ---: | ---: |
+| Two tables, counter on node 1 | 25.4 | 1 |
+| Two tables, counter on node 3 | 18.8 | 3 |
+| One table, versions on node 1 | 31.9 | 35 |
+
+Moving the counter lease reduced throughput in all three rounds. One table
+had the highest throughput and the most exhausted requests in each round.
+All nodes shared hardware and used loopback transport. Cross-host latency
+and production throughput remain unmeasured.
 
 In three cleanup runs, each with 65 aged tombstones per prefix across 100
 prefixes, the worker removed 6,400 in about 0.76 seconds and preserved all 100
 latest revisions. A separate regression test covers an empty list, reopening the backend,
-watch resumption, and cleanup once a newer revision exists. For now the
-two-table driver is the simpler implementation overall.
+watch resumption, and cleanup once a newer revision exists. The one-table write path removes the separate counter. The two-table driver
+has simpler cleanup and exhausted fewer requests in both contention tests.
 
 ## Comparison with the anchor implementation
 
