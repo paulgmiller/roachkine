@@ -134,9 +134,9 @@ host load and do not establish a precise causal throughput difference.
 
 ## Verification
 
-The unit and race suites passed, including reopening an explicit-version
-database, rejecting mixed schemas and rejecting an original native
-database created with the pre-fork executable. The Kubernetes apiserver
+Only unified MVCC is supported. Schema rejection tests check that older
+stores are refused without initializing a new unified table or altering
+their rows. During the original layout comparison, the Kubernetes apiserver
 storage harness passed in single and split modes with the repository's
 six global-compaction exclusions and WatchFromZero exclusion. The K3s
 smoke test passed create, update, delete and replay. No existing

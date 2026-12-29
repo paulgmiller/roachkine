@@ -197,3 +197,12 @@ func TestCockroachListThenWatchClosesConcurrentWriteGap(t *testing.T) {
 		}
 	}
 }
+
+func TestRequireCockroachEndpoint(t *testing.T) {
+	for _, dsn := range []string{"", "cockroach://", "postgres://user:secret@db/test", "sqlite://state.db"} {
+		_, err := endpoint.Listen(t.Context(), endpoint.Config{Endpoint: dsn})
+		if err == nil || !strings.Contains(err.Error(), "cockroach:// endpoint is required") || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("unexpected validation error: %v", err)
+		}
+	}
+}

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/paulgmiller/roachkine/pkg/cockroach"
 	"github.com/paulgmiller/roachkine/pkg/server"
 )
 
@@ -22,7 +21,7 @@ func testBackend(t testing.TB, params string) (*backend, func() *backend) {
 	return openDatabase(t, params, true)
 }
 
-func databaseConfig(t testing.TB, params string) (context.Context, *sync.WaitGroup, *cockroach.Config) {
+func databaseConfig(t testing.TB, params string) (context.Context, *sync.WaitGroup, *Config) {
 	t.Helper()
 	dsn := os.Getenv("KINE_COCKROACH_TEST_DSN")
 	if dsn == "" {
@@ -55,7 +54,7 @@ func databaseConfig(t testing.TB, params string) (context.Context, *sync.WaitGro
 		}
 		admin.Close(context.Background())
 	})
-	return ctx, wg, &cockroach.Config{Endpoint: "cockroach://" + strings.TrimPrefix(u.String(), "postgres://")}
+	return ctx, wg, &Config{Endpoint: "cockroach://" + strings.TrimPrefix(u.String(), "postgres://")}
 }
 func openDatabase(t testing.TB, params string, live bool) (*backend, func() *backend) {
 	t.Helper()
@@ -477,7 +476,7 @@ func TestNativeRejectsLegacySQLLogDatabase(t *testing.T) {
 	}
 	config := b.pool.Config().ConnConfig.ConnString()
 	wg := &sync.WaitGroup{}
-	_, err := New(t.Context(), wg, &cockroach.Config{Endpoint: "cockroach://" + strings.TrimPrefix(config, "postgres://")})
+	_, err := New(t.Context(), wg, &Config{Endpoint: "cockroach://" + strings.TrimPrefix(config, "postgres://")})
 	if err == nil || !strings.Contains(err.Error(), "migration is not supported") {
 		t.Fatalf("legacy database was not rejected: %v", err)
 	}
@@ -660,34 +659,29 @@ func TestNativeLocalEventsMatchPeerFeed(t *testing.T) {
 	}
 }
 
-func TestReopenExistingVersions(t *testing.T) {
-	ctx, wg, cfg := databaseConfig(t, "")
-	old, err := cockroach.New(ctx, wg, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const key = "/registry/pods/default/existing"
-	rev, err := old.Create(ctx, key, []byte("preserved"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := New(ctx, wg, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, wrong := reopened.(*backend); wrong {
-		t.Fatal("opened an existing version database as unified")
-	}
-	_, kv, err := reopened.Get(ctx, key, 0, false)
-	if err != nil || kv == nil || kv.ModRevision != rev || string(kv.Value) != "preserved" {
-		t.Fatal(kv, err)
-	}
-	if r, _, ok, err := reopened.Update(ctx, key, []byte("updated"), rev, 0); err != nil || !ok || r != rev+1 {
-		t.Fatal(r, ok, err)
-	}
-	_, kv, err = old.Get(ctx, key, 0, false)
-	if err != nil || kv == nil || string(kv.Value) != "updated" {
-		t.Fatal(kv, err)
+func TestRejectIncompatibleSchemaBeforeSetup(t *testing.T) {
+	for _, table := range []string{"rk_versions", "rk_domains", "kine_crdb_settings", "kine_crdb_domains", "kine_all"} {
+		t.Run(table, func(t *testing.T) {
+			ctx, wg, cfg := databaseConfig(t, "")
+			conn, err := pgx.Connect(ctx, strings.Replace(cfg.Endpoint, "cockroach://", "postgres://", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+			if _, err = conn.Exec(ctx, "CREATE TABLE "+table+" (id INT PRIMARY KEY)"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = conn.Exec(ctx, "INSERT INTO "+table+" VALUES (42)"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = New(ctx, wg, cfg); err == nil || !strings.Contains(err.Error(), "fresh database") {
+				t.Fatalf("expected schema rejection, got %v", err)
+			}
+			var intact bool
+			if err = conn.QueryRow(ctx, "SELECT to_regclass('rk_unified') IS NULL AND EXISTS(SELECT 1 FROM "+table+" WHERE id=42)").Scan(&intact); err != nil || !intact {
+				t.Fatalf("unexpected schema change: %v", err)
+			}
+		})
 	}
 }
 
@@ -696,9 +690,6 @@ func TestRefuseMixedFormats(t *testing.T) {
 	db, err := New(ctx, wg, cfg)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err = cockroach.New(ctx, wg, cfg); err == nil {
-		t.Fatal("explicit versions opened unified database")
 	}
 	if _, err = db.(*backend).pool.Exec(ctx, "CREATE TABLE rk_versions(id INT PRIMARY KEY)"); err != nil {
 		t.Fatal(err)

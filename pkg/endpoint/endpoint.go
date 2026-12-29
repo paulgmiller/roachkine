@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/golang/protobuf/proto"
-	"github.com/paulgmiller/roachkine/pkg/cockroach"
 	"github.com/paulgmiller/roachkine/pkg/unified"
 
 	"github.com/paulgmiller/roachkine/pkg/server"
@@ -41,7 +40,7 @@ type Config struct {
 	WaitGroup            *sync.WaitGroup
 	Listener             string
 	Endpoint             string
-	ConnectionPoolConfig cockroach.PoolConfig
+	ConnectionPoolConfig unified.PoolConfig
 	ServerTLSConfig      tls.Config
 	BackendTLSConfig     tls.Config
 	MetricsRegisterer    prometheus.Registerer
@@ -64,7 +63,7 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 		}
 	}()
 
-	backend, err := unified.New(bctx, wg, &cockroach.Config{
+	backend, err := unified.New(bctx, wg, &unified.Config{
 		MetricsRegisterer:    config.MetricsRegisterer,
 		Endpoint:             config.Endpoint,
 		BackendTLSConfig:     config.BackendTLSConfig,

@@ -15,11 +15,24 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/paulgmiller/roachkine/pkg/cockroach"
 	"github.com/paulgmiller/roachkine/pkg/server"
+	"github.com/paulgmiller/roachkine/pkg/tls"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 )
+
+type Config struct {
+	Endpoint             string
+	BackendTLSConfig     tls.Config
+	MetricsRegisterer    prometheus.Registerer
+	ConnectionPoolConfig PoolConfig
+}
+
+type PoolConfig struct {
+	MaxOpen     int
+	MaxLifetime time.Duration
+	MaxIdleTime time.Duration
+}
 
 type store struct {
 	pool       *pgxpool.Pool
@@ -48,11 +61,8 @@ type backend struct {
 
 var _ server.Backend = (*backend)(nil)
 
-var errVersions = errors.New("existing rk_versions database")
-
-// New uses unified MVCC for fresh databases and reopens explicit versions
-// in place. Never reinterpret an old schema as an empty cluster.
-func New(ctx context.Context, wg *sync.WaitGroup, cfg *cockroach.Config) (server.Backend, error) {
+// New opens a unified MVCC database or initializes an empty database.
+func New(ctx context.Context, wg *sync.WaitGroup, cfg *Config) (server.Backend, error) {
 	dsn, ok := strings.CutPrefix(cfg.Endpoint, "cockroach://")
 	if !ok || dsn == "" {
 		return nil, errors.New("a cockroach:// endpoint is required")
@@ -120,10 +130,6 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *cockroach.Config) (server
 	s.watchLag = prometheus.NewGauge(prometheus.GaugeOpts{Name: "kine_cockroach_watch_lag_seconds", Help: "Age of the last resolved live changefeed frontier."})
 	s.buffered = prometheus.NewGauge(prometheus.GaugeOpts{Name: "kine_cockroach_pending_bytes", Help: "Live changefeed bytes waiting for complete, contiguous resource revisions."})
 	if err := s.setup(ctx); err != nil {
-		if errors.Is(err, errVersions) {
-			pool.Close()
-			return cockroach.New(ctx, wg, cfg)
-		}
 		var pe *pgconn.PgError
 		if !errors.As(err, &pe) || (pe.Code != "3D000" && !(pe.Code == "42602" && pe.Message == "no database or schema specified")) {
 			pool.Close()
@@ -143,10 +149,6 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *cockroach.Config) (server
 			return nil, createErr
 		}
 		if err := s.setup(ctx); err != nil {
-			if errors.Is(err, errVersions) {
-				pool.Close()
-				return cockroach.New(ctx, wg, cfg)
-			}
 			pool.Close()
 			return nil, err
 		}
@@ -177,19 +179,16 @@ func (s *store) setup(ctx context.Context) error {
 		return errors.New("experimental cockroach driver requires CockroachDB v26.2.x")
 	}
 
-	var versions, settings, legacy, unified bool
-	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('rk_versions') IS NOT NULL,
- to_regclass('kine_crdb_settings') IS NOT NULL,
- to_regclass('kine') IS NOT NULL OR to_regclass('rk_domains') IS NOT NULL OR
- to_regclass('kine_crdb_domains') IS NOT NULL OR to_regclass('kine_all') IS NOT NULL,
- to_regclass('rk_unified') IS NOT NULL`).Scan(&versions, &settings, &legacy, &unified); err != nil {
+	var incompatible bool
+	if err := s.pool.QueryRow(ctx, `SELECT
+   to_regclass('rk_versions') IS NOT NULL OR to_regclass('rk_domains') IS NOT NULL OR
+   to_regclass('kine') IS NOT NULL OR to_regclass('kine_crdb_domains') IS NOT NULL OR
+   to_regclass('kine_all') IS NOT NULL OR
+   (to_regclass('rk_unified') IS NOT NULL AND to_regclass('kine_crdb_settings') IS NULL)`).Scan(&incompatible); err != nil {
 		return err
 	}
-	if versions && !settings && !legacy && !unified {
-		return errVersions
-	}
-	if legacy || versions || unified && !settings {
-		return errors.New("unrecognized storage format requires a fresh database; migration is not supported")
+	if incompatible {
+		return errors.New("unified MVCC requires a fresh database; migration is not supported")
 	}
 	var enabled bool
 	if err := s.pool.QueryRow(ctx, "SHOW CLUSTER SETTING kv.rangefeed.enabled").Scan(&enabled); err != nil {
