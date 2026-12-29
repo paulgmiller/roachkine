@@ -76,7 +76,7 @@ func (b *backend) columns(keysOnly bool) string {
 	if keysOnly {
 		value = "''::BYTES"
 	}
-	return "key," + value + ",create_revision,mod_revision,version,lease"
+	return "key," + value + ",create_revision,revision,version,lease"
 }
 
 func (b *backend) scanKV(row scanner) (*server.KeyValue, error) {
@@ -106,8 +106,8 @@ func (b *backend) mutate(ctx context.Context, key string, value []byte, expected
 		// Keep lock acquisition ahead of the object read, without waiting
 		// for a second round trip while holding the resource lock.
 		var reads pgx.Batch
-		reads.Queue("SELECT revision FROM rk_unified WHERE kind=0 AND key='' AND domain=$1 FOR UPDATE", domain)
-		reads.Queue("SELECT "+b.columns(false)+" FROM rk_unified WHERE kind=2 AND domain=$1 AND key=$2", domain, []byte(key))
+		reads.Queue("SELECT revision FROM rk_unified WHERE key='' AND domain=$1 FOR UPDATE", domain)
+		reads.Queue("SELECT "+b.columns(false)+" FROM rk_unified WHERE domain=$1 AND key=$2", domain, []byte(key))
 		results := tx.SendBatch(ctx, &reads)
 		if err := results.QueryRow().Scan(&rev); err != nil {
 			_ = results.Close()
@@ -139,17 +139,17 @@ func (b *backend) mutate(ctx context.Context, key string, value []byte, expected
 			return errors.New("resource revision exhausted")
 		}
 		rev++
-		writes.Queue(`UPDATE rk_unified SET revision=$2 WHERE kind=0 AND key='' AND domain=$1`, domain, rev)
+		writes.Queue(`UPDATE rk_unified SET revision=$2 WHERE key='' AND domain=$1`, domain, rev)
 		if op == "delete" {
 			kv = old
-			writes.Queue(`DELETE FROM rk_unified WHERE kind=2 AND domain=$1 AND key=$2`, domain, []byte(key))
+			writes.Queue(`DELETE FROM rk_unified WHERE domain=$1 AND key=$2`, domain, []byte(key))
 		} else {
 			create, version := rev, int64(1)
 			if exists {
 				create, version = old.CreateRevision, old.Version+1
 			}
-			writes.Queue(`UPSERT INTO rk_unified(domain,kind,key,value,create_revision,mod_revision,version,lease,expires_at)
-			 VALUES ($1,2,$2,$3,$4,$5,$6,$7,CASE WHEN $7::INT8>0 THEN now()+$7*INTERVAL '1 second' ELSE NULL END)`, domain, []byte(key), value, create, rev, version, lease)
+			writes.Queue(`UPSERT INTO rk_unified(domain,key,value,create_revision,revision,version,lease,expires_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7::INT8>0 THEN now()+$7*INTERVAL '1 second' ELSE NULL END)`, domain, []byte(key), value, create, rev, version, lease)
 			kv = &server.KeyValue{Key: key, Value: value, CreateRevision: create, ModRevision: rev, Version: version, Lease: lease}
 		}
 		err = tx.SendBatch(ctx, &writes).Close()
@@ -257,9 +257,9 @@ func (b *backend) getLatest(ctx context.Context, key string, keysOnly bool) (int
 	kv := &server.KeyValue{Key: key}
 	const fields = ", o.key IS NOT NULL, "
 	const tail = ", coalesce(o.create_revision,0), coalesce(o.version,0), coalesce(o.lease,0) "
-	const join = " LEFT JOIN rk_unified AS o ON o.kind=2 AND o.domain=$1 AND o.key="
+	const join = " LEFT JOIN rk_unified AS o ON o.domain=$1 AND o.key="
 	var err error
-	query := "SELECT d.revision, coalesce(o.mod_revision,0)" + fields + value + tail + "FROM rk_unified AS d" + join + "$2 WHERE d.kind=0 AND d.key='' AND d.domain=$1"
+	query := "SELECT d.revision, coalesce(o.revision,0)" + fields + value + tail + "FROM rk_unified AS d" + join + "$2 WHERE d.key='' AND d.domain=$1"
 	err = b.pool.QueryRow(ctx, query, b.domain, []byte(key)).Scan(&current, &kv.ModRevision, &found, &kv.Value, &kv.CreateRevision, &kv.Version, &kv.Lease)
 	if err != nil || !found {
 		return current, nil, translate(err)
@@ -322,11 +322,11 @@ func (b *backend) Count(ctx context.Context, key, end string, revision int64) (i
 func (b *backend) countOnce(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
 	where, args := rangeSQL(key, end)
 	args = append([]any{b.domain}, args...)
-	countSQL := "SELECT count(*) FROM rk_unified WHERE kind=2 AND domain=$1 AND " + where
+	countSQL := "SELECT count(*) FROM rk_unified WHERE domain=$1 AND key<>'' AND " + where
 	var count int64
 	// Pagination requests a count pinned to the revision just listed. Only
 	// use this statement if that revision is still current at its snapshot.
-	query := "SELECT revision, (" + countSQL + ") FROM rk_unified WHERE kind=0 AND key='' AND domain=$1"
+	query := "SELECT revision, (" + countSQL + ") FROM rk_unified WHERE key='' AND domain=$1"
 	if revision > 0 {
 		args = append(args, revision)
 		query += fmt.Sprintf(" AND revision=$%d", len(args))
@@ -350,7 +350,7 @@ func (b *backend) listSQL(key, end string, limit int64, keysOnly bool) (string, 
 	where, args := rangeSQL(key, end)
 	args = append([]any{b.domain}, args...)
 	cols := b.columns(keysOnly)
-	query := `SELECT ` + cols + ` FROM rk_unified WHERE kind=2 AND domain=$1 AND ` + where + ` ORDER BY key`
+	query := `SELECT ` + cols + ` FROM rk_unified WHERE domain=$1 AND key<>'' AND ` + where + ` ORDER BY key`
 	if limit > 0 {
 		args = append(args, limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))

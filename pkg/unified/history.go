@@ -20,7 +20,7 @@ type head struct {
 func (h *head) read(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, domain string) error {
-	return q.QueryRow(ctx, `SELECT revision,crdb_internal_mvcc_timestamp::STRING,born::STRING,cluster_logical_timestamp()::STRING FROM rk_unified WHERE domain=$1 AND kind=0 AND key=''`, domain).Scan(&h.revision, &h.stamp, &h.born, &h.now)
+	return q.QueryRow(ctx, `SELECT revision,crdb_internal_mvcc_timestamp::STRING,born::STRING,cluster_logical_timestamp()::STRING FROM rk_unified WHERE domain=$1 AND key=''`, domain).Scan(&h.revision, &h.stamp, &h.born, &h.now)
 }
 
 // Collisions evict entries. The full identity must match before using a hit.
@@ -126,7 +126,7 @@ func (b *backend) resolve(ctx context.Context, h head, want int64, op string) (s
 		var rev int64
 		var stamp string
 		b.metrics.WithLabelValues(op + "_probe").Inc()
-		err := b.pool.QueryRow(ctx, `SELECT revision,crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME `+decimalHLC(at)+` WHERE domain=$1 AND kind=0 AND key=''`, b.domain).Scan(&rev, &stamp)
+		err := b.pool.QueryRow(ctx, `SELECT revision,crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME `+decimalHLC(at)+` WHERE domain=$1 AND key=''`, b.domain).Scan(&rev, &stamp)
 		// The initialization transaction can commit later than its proposed time.
 		if errors.Is(err, pgx.ErrNoRows) || err == nil && rev < want {
 			lo.Add(at, one)

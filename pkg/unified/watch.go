@@ -29,13 +29,11 @@ type subscription struct {
 }
 
 type cdcRow struct {
-	Kind           int    `json:"kind"`
 	Domain         string `json:"domain"`
 	Key            string `json:"key"`
 	Value          string `json:"value"`
 	Revision       int64  `json:"revision"`
 	CreateRevision int64  `json:"create_revision"`
-	ModRevision    int64  `json:"mod_revision"`
 	Version        int64  `json:"version"`
 	Lease          int64  `json:"lease"`
 }
@@ -63,7 +61,7 @@ func (r *cdcRow) kv() (*server.KeyValue, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &server.KeyValue{Key: string(key), Value: value, CreateRevision: r.CreateRevision, ModRevision: r.ModRevision, Version: r.Version, Lease: r.Lease}, nil
+	return &server.KeyValue{Key: string(key), Value: value, CreateRevision: r.CreateRevision, ModRevision: r.Revision, Version: r.Version, Lease: r.Lease}, nil
 }
 
 type pending struct {
@@ -126,13 +124,14 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 	if row == nil || (domain != "" && row.Domain != domain) {
 		return nil
 	}
-	counter := row.Kind == 0
-	if counter {
-		if e.After == nil || row.Revision < 1 {
-			return errors.New("invalid counter change")
-		}
-	} else if row.Kind != 2 {
-		return fmt.Errorf("unexpected unified row kind %d", row.Kind)
+	// CockroachDB encodes BYTES as a hex string prefixed with \x. A
+	// missing key is malformed and must never be treated as a counter.
+	if !strings.HasPrefix(row.Key, `\x`) {
+		return errors.New("invalid changefeed key")
+	}
+	counter := row.Key == `\x`
+	if counter && (e.After == nil || row.Revision < 1) {
+		return errors.New("invalid counter change")
 	}
 	if !hlcPattern.MatchString(e.Updated) {
 		return errors.New("changefeed omitted exact update timestamp")
@@ -167,7 +166,7 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 	if d.bytes > maxPendingBytes {
 		return server.ErrGRPCUnhealthy
 	}
-	logrus.Tracef("COCKROACH CDC domain=%s topic=%s revision=%d modRevision=%d delivered=%d timestamp=%s counter=%v object=%v", p.domain, topic, row.Revision, row.ModRevision, d.delivered[p.domain], p.timestamp, p.counter != nil, p.object != nil)
+	logrus.Tracef("COCKROACH CDC domain=%s topic=%s revision=%d delivered=%d timestamp=%s counter=%v object=%v", p.domain, topic, row.Revision, d.delivered[p.domain], p.timestamp, p.counter != nil, p.object != nil)
 	// Every mutation writes exactly one object and one counter update.
 	// Once the pair is present, contiguous counter revisions establish order
 	// without waiting for a (potentially seconds-late) resolved timestamp.
@@ -301,7 +300,7 @@ func (s *store) feed(ctx context.Context, cursor, end, domain string, emit func(
 	}
 	// Establish the revision baseline at the exact changefeed cursor. A
 	// SQL read of the latest counters here would skip concurrent mutations.
-	baselineQuery := `SELECT domain,revision FROM rk_unified AS OF SYSTEM TIME ` + cursor + " WHERE kind=0"
+	baselineQuery := `SELECT domain,revision FROM rk_unified AS OF SYSTEM TIME ` + cursor + " WHERE key=''"
 	if domain != "" {
 		baselineQuery += ` AND domain=$1`
 	}

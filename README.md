@@ -2,7 +2,7 @@
 
 RoachKine serves the Kubernetes etcd v3 storage interface on CockroachDB
 v26.2.x using unified MVCC. Start with a fresh database or reopen an
-existing format 2 store. Older formats, including `rk_versions`, are rejected.
+existing format 3 store. Older formats, including `rk_versions`, are rejected.
 RoachKine does not migrate existing data.
 
 ## Start a unified store
@@ -22,8 +22,10 @@ bin/roachkine --endpoint 'cockroach://user:password@host:26257/kubernetes?sslmod
 
 Each resource prefix owns a sequential revision counter. A serializable
 mutation updates that counter and changes one live key. The primary key
-of `rk_unified` is `(domain, kind, key)`. Kind 0 holds the counter with an
-empty key and kind 2 holds live objects. A domain can span multiple ranges.
+of `rk_unified` is `(domain, key)`. The empty key holds the resource
+counter. Nonempty keys hold live objects. The `revision` column records the
+domain head on the counter and the last modification on each object. A
+domain can span multiple ranges.
 
 The counter and object share a commit timestamp. Watches pair their
 changefeed events by domain and timestamp, including physical deletes.
@@ -45,7 +47,7 @@ hours. Unified endpoints can set `history-retention` and `gc-retention`
 as Go durations. GC must be at least twice the history window. Replicas
 must agree with the persisted settings.
 
-See the [unified implementation](pkg/unified) and
+See [how watches work](docs/watches.md), the [unified implementation](pkg/unified) and
 [layout experiment results](docs/unified-layout.md).
 
 ## API-server watch-cache memory to measure

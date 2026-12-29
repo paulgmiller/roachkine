@@ -210,23 +210,25 @@ func (s *store) setup(ctx context.Context) error {
 	if !supported {
 		return errors.New("original anchor format requires a fresh database; migration is not supported")
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO kine_crdb_settings VALUES(1,2,$1,$2,$3) ON CONFLICT DO NOTHING`, s.registry, s.history.Seconds(), s.gc.Seconds()); err != nil {
+	if _, err := s.pool.Exec(ctx, `INSERT INTO kine_crdb_settings VALUES(1,3,$1,$2,$3) ON CONFLICT DO NOTHING`, s.registry, s.history.Seconds(), s.gc.Seconds()); err != nil {
 		return err
 	}
 	var matches bool
-	if err := s.pool.QueryRow(ctx, `SELECT unified_format=2 AND registry=$1 AND history_seconds=$2 AND gc_seconds=$3 FROM kine_crdb_settings WHERE id=1`, s.registry, s.history.Seconds(), s.gc.Seconds()).Scan(&matches); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT unified_format=3 AND registry=$1 AND history_seconds=$2 AND gc_seconds=$3 FROM kine_crdb_settings WHERE id=1`, s.registry, s.history.Seconds(), s.gc.Seconds()).Scan(&matches); err != nil {
 		return err
 	}
 	if !matches {
 		return errors.New("unified format, registry or retention mismatch")
 	}
-	// Kind 0 is the resource counter. Kind 2 holds live keys.
+	// The empty key holds the domain's head revision. Nonempty keys store
+	// live objects and their last modification revision. The partial index
+	// keeps counts independent of the size of the object values.
 	if _, err := s.pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS rk_unified (
- domain STRING NOT NULL, kind INT NOT NULL, key BYTES NOT NULL DEFAULT '',
- revision INT8, born DECIMAL, value BYTES, create_revision INT8,
- mod_revision INT8, version INT8, lease INT8, expires_at TIMESTAMPTZ,
- PRIMARY KEY(domain,kind,key),
- INDEX rk_keys(domain,key) WHERE kind=2,
+ domain STRING NOT NULL, key BYTES NOT NULL,
+ revision INT8 NOT NULL, born DECIMAL, value BYTES, create_revision INT8,
+ version INT8, lease INT8, expires_at TIMESTAMPTZ,
+ PRIMARY KEY(domain,key),
+ INDEX rk_keys(domain,key) WHERE key<>'',
  INDEX rk_expiry(expires_at) WHERE expires_at IS NOT NULL
  )`); err != nil {
 		return err
@@ -276,6 +278,10 @@ func (b *backend) Start(ctx context.Context) error {
 // resource identifies the actual storage prefix, not API group/version names.
 // Aliases sharing a Kubernetes storage prefix consequently share a counter.
 func (b *backend) resource(key, end string) (string, error) {
+	// Empty keys are reserved for counters, including in internal domains.
+	if key == "" {
+		return "", server.ErrNotSupported
+	}
 	// K3s stores bootstrap records outside the Kubernetes registry. This
 	// reserved prefix has its own counter and never shares resource revisions.
 	if strings.HasPrefix(key, "/bootstrap") {
@@ -287,7 +293,7 @@ func (b *backend) resource(key, end string) (string, error) {
 	// Non-path bookkeeping keys occupy one separate internal domain. This
 	// also supports prefix queries on such keys without inventing revisions
 	// comparable to any Kubernetes resource.
-	if key != "" && !strings.HasPrefix(key, "/") && key != "\x00" && key != "compact_rev_key" && key != "compact_rev_key_apiserver" {
+	if !strings.HasPrefix(key, "/") && key != "\x00" && key != "compact_rev_key" && key != "compact_rev_key_apiserver" {
 		if (end != "" && (end <= key || strings.HasPrefix(end, "/"))) || (b.domain != "" && b.domain != "@internal") {
 			return "", server.ErrNotSupported
 		}
@@ -343,7 +349,7 @@ func (b *backend) ensure(ctx context.Context, domain string) error {
 		return nil
 	}
 	err := b.retry(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO rk_unified(domain,kind,revision,born) VALUES ($1,0,1,cluster_logical_timestamp()) ON CONFLICT DO NOTHING`, domain)
+		_, err := tx.Exec(ctx, `INSERT INTO rk_unified(domain,key,revision,born) VALUES ($1,'',1,cluster_logical_timestamp()) ON CONFLICT DO NOTHING`, domain)
 		return err
 	})
 	if err == nil {
@@ -357,7 +363,7 @@ func (b *backend) CurrentRevision(ctx context.Context) (int64, error) {
 		return 0, nil
 	} // no synthetic global revision
 	var rev int64
-	err := b.pool.QueryRow(ctx, `SELECT revision FROM rk_unified WHERE kind=0 AND key='' AND domain=$1`, b.domain).Scan(&rev)
+	err := b.pool.QueryRow(ctx, `SELECT revision FROM rk_unified WHERE key='' AND domain=$1`, b.domain).Scan(&rev)
 	return rev, err
 }
 
@@ -385,7 +391,7 @@ func (b *backend) maintenance(ctx context.Context) {
 }
 
 func (b *backend) expire(ctx context.Context) error {
-	rows, err := b.pool.Query(ctx, `SELECT key,mod_revision FROM rk_unified WHERE expires_at <= now() LIMIT 1000`)
+	rows, err := b.pool.Query(ctx, `SELECT key,revision FROM rk_unified WHERE expires_at <= now() LIMIT 1000`)
 	if err != nil {
 		return err
 	}

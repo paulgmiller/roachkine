@@ -12,7 +12,6 @@ import (
 )
 
 const benchDomain = "/registry/pods"
-const benchObject = 2
 
 // Zone preferences may take longer to converge than a short fixture load.
 // Wait for all the fixture's ranges, including secondary index spans.
@@ -37,7 +36,7 @@ func settleLeases(t *testing.T, b *backend) {
 
 func checkLayout(t *testing.T, b *backend, phase string) {
 	t.Helper()
-	for _, key := range []string{"0,''", fmt.Sprintf("%d,'/registry/pods/bench/00000'", benchObject), fmt.Sprintf("%d,'/registry/pods/bench/09999'", benchObject)} {
+	for _, key := range []string{"''", "'/registry/pods/bench/00000'", "'/registry/pods/bench/09999'"} {
 		var id, store int
 		if err := b.pool.QueryRow(t.Context(), "SELECT range_id,lease_holder FROM [SHOW RANGE FROM TABLE rk_unified FOR ROW ('/registry/pods',"+key+")]").Scan(&id, &store); err != nil {
 			t.Fatal(err)
@@ -54,7 +53,7 @@ func loadHistory(t *testing.T, b *backend, depth int) int64 {
 	for _, stmt := range []string{
 		"ALTER TABLE rk_unified CONFIGURE ZONE USING constraints=COPY FROM PARENT,lease_preferences='[[+host=n1]]'",
 		"ALTER TABLE rk_unified SPLIT AT VALUES ('/registry/pods'),('/registry/pods0')",
-		fmt.Sprintf("ALTER TABLE rk_unified SPLIT AT VALUES ('/registry/pods',%d,'/registry/pods/bench/05000')", benchObject),
+		"ALTER TABLE rk_unified SPLIT AT VALUES ('/registry/pods','/registry/pods/bench/05000')",
 	} {
 		if _, e := b.pool.Exec(ctx, stmt); e != nil {
 			t.Fatal(e)
@@ -65,9 +64,9 @@ func loadHistory(t *testing.T, b *backend, depth int) int64 {
 		if e := b.retry(ctx, func(tx pgx.Tx) error {
 			q := new(pgx.Batch)
 			const source = ` FROM (SELECT x,('/registry/pods/bench/'||lpad(mod(x-2,10000)::STRING,5,'0'))::BYTES AS k FROM generate_series($1::INT8+1,$1::INT8+1000) s(x))`
-			q.Queue(fmt.Sprintf(`UPSERT INTO rk_unified(domain,kind,key,value,create_revision,mod_revision,version,lease)
-   SELECT '/registry/pods',%d,k,repeat(md5(x::STRING),128)::BYTES,mod(x-2,10000)+2,x,1+((x-2)//10000),0`, benchObject)+source, start)
-			q.Queue("UPDATE rk_unified SET revision=$1 WHERE domain=$2 AND kind=0", start+1000, benchDomain)
+			q.Queue(`UPSERT INTO rk_unified(domain,key,value,create_revision,revision,version,lease)
+   SELECT '/registry/pods',k,repeat(md5(x::STRING),128)::BYTES,mod(x-2,10000)+2,x,1+((x-2)//10000),0`+source, start)
+			q.Queue("UPDATE rk_unified SET revision=$1 WHERE domain=$2 AND key=''", start+1000, benchDomain)
 			return tx.SendBatch(ctx, q).Close()
 		}); e != nil {
 			t.Fatal(e)

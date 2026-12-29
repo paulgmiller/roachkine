@@ -119,7 +119,7 @@ func TestNativeMVCCAndIndependentCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	var objectTime string
-	query := `SELECT crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME ` + oldTime + ` WHERE kind=2 AND domain=$1 AND key=$2`
+	query := `SELECT crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME ` + oldTime + ` WHERE domain=$1 AND key=$2`
 	if err := b.pool.QueryRow(ctx, query, "/registry/pods", []byte(key)).Scan(&objectTime); err != nil {
 		t.Fatal(err)
 	}
@@ -267,12 +267,12 @@ func TestDecoderRequiresCompletePairAndCorrelatesDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before := &cdcRow{Kind: 2, Domain: "pods", Key: `\x61`, Value: `\x76`, CreateRevision: 2, ModRevision: 3, Version: 2}
+	before := &cdcRow{Domain: "pods", Key: `\x61`, Value: `\x76`, CreateRevision: 2, Revision: 3, Version: 2}
 	accept("rk_unified", envelope{Before: before, Updated: "100.0000000001"})
 	if len(batches) != 0 {
 		t.Fatal("emitted before counter arrived")
 	}
-	accept("rk_unified", envelope{After: &cdcRow{Kind: 0, Domain: "pods", Revision: 4}, Updated: "100.0000000001"})
+	accept("rk_unified", envelope{After: &cdcRow{Key: `\x`, Domain: "pods", Revision: 4}, Updated: "100.0000000001"})
 	accept("", envelope{Resolved: "100.0000000000"})
 	accept("", envelope{Resolved: "100.0000000001"})
 	if len(batches) != 1 || batches[0].Events[0].KV.ModRevision != 4 || batches[0].Events[0].PrevKV.ModRevision != 3 {
@@ -287,7 +287,7 @@ func TestDecoderRequiresCompletePairAndCorrelatesDelete(t *testing.T) {
 	}
 	// A recovery can re-emit an entire transaction; it must not deliver twice.
 	accept("rk_unified", envelope{Before: before, Updated: "100.0000000001"})
-	accept("rk_unified", envelope{After: &cdcRow{Kind: 0, Domain: "pods", Revision: 4}, Updated: "100.0000000001"})
+	accept("rk_unified", envelope{After: &cdcRow{Key: `\x`, Domain: "pods", Revision: 4}, Updated: "100.0000000001"})
 	accept("", envelope{Resolved: "100.0000000001"})
 	if len(batches) != 1 {
 		t.Fatal("duplicate delivery")
@@ -311,8 +311,8 @@ func TestDecoderOrdersIndependentResourcesWithoutWaitingForResolved(t *testing.T
 		}
 	}
 	pair := func(domain string, rev int64, ts string) {
-		accept("rk_unified", envelope{After: &cdcRow{Kind: 0, Domain: domain, Revision: rev}, Updated: ts})
-		accept("rk_unified", envelope{After: &cdcRow{Kind: 2, Domain: domain, Key: `\x61`, Value: `\x76`, CreateRevision: rev, ModRevision: rev, Version: 1}, Updated: ts})
+		accept("rk_unified", envelope{After: &cdcRow{Key: `\x`, Domain: domain, Revision: rev}, Updated: ts})
+		accept("rk_unified", envelope{After: &cdcRow{Domain: domain, Key: `\x61`, Value: `\x76`, CreateRevision: rev, Revision: rev, Version: 1}, Updated: ts})
 	}
 	pair("pods", 3, "100.0000000002")
 	if len(got) != 0 {
@@ -345,7 +345,7 @@ func TestNativeResourceLocksAndConcurrentCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT revision FROM rk_unified WHERE kind=0 AND key='' AND domain='/registry/pods' FOR UPDATE`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT revision FROM rk_unified WHERE key='' AND domain='/registry/pods' FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
 	independentCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -522,7 +522,7 @@ func TestDecoderCheckpointsOnlyCompleteFrontiers(t *testing.T) {
 	if err := d.accept("", []byte(`{"resolved":"10.0"}`), "", emit, checkpoint); err != nil || frontier != "10.0" {
 		t.Fatalf("initial checkpoint %q: %v", frontier, err)
 	}
-	if err := d.accept("rk_unified", []byte(`{"after":{"domain":"pods","kind":2},"updated":"11.0"}`), "", emit, checkpoint); err != nil {
+	if err := d.accept("rk_unified", []byte(`{"after":{"domain":"pods","key":"\\x61"},"updated":"11.0"}`), "", emit, checkpoint); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.accept("", []byte(`{"resolved":"12.0"}`), "", emit, checkpoint); err == nil || frontier != "10.0" {
@@ -550,10 +550,10 @@ func TestNativeStaleCASPreservesCounter(t *testing.T) {
 	}
 	var head, count, mod, version, lease int64
 	var data []byte
-	err = db.pool.QueryRow(ctx, `SELECT d.revision, o.mod_revision, o.version, o.lease, o.value,
+	err = db.pool.QueryRow(ctx, `SELECT d.revision, o.revision, o.version, o.lease, o.value,
  (SELECT count(*) FROM rk_unified WHERE domain=d.domain)
  FROM rk_unified d JOIN rk_unified o USING(domain)
- WHERE d.kind=0 AND o.kind=2 AND d.domain='/registry/pods' AND o.key=$1`, []byte(key)).Scan(&head, &mod, &version, &lease, &data, &count)
+ WHERE d.key='' AND d.domain='/registry/pods' AND o.key=$1`, []byte(key)).Scan(&head, &mod, &version, &lease, &data, &count)
 	if err != nil || head != next || mod != next || version != 2 || lease != 60 || string(data) != "v2" || count != 2 {
 		t.Fatalf("head=%d mod=%d version=%d lease=%d value=%q count=%d err=%v", head, mod, version, lease, data, count, err)
 	}
@@ -692,5 +692,31 @@ func TestRefuseMixedFormats(t *testing.T) {
 	}
 	if _, err = New(ctx, wg, cfg); err == nil {
 		t.Fatal("mixed formats were accepted")
+	}
+}
+
+func TestEmptyKeyReservedForCounter(t *testing.T) {
+	for _, domain := range []string{"", "/registry/pods", "@internal"} {
+		b := &backend{store: &store{registry: "/registry"}, domain: domain}
+		for _, end := range []string{"", "/registry/pods0"} {
+			if _, err := b.resource("", end); !errors.Is(err, server.ErrNotSupported) {
+				t.Fatalf("empty object key accepted in domain %q with end %q: %v", domain, end, err)
+			}
+		}
+	}
+}
+
+func TestDecoderDistinguishesEmptyAndMissingKeys(t *testing.T) {
+	d := newDecoder()
+	var rev int64
+	emit := func(_ string, batch server.EventBatch) error {
+		rev = batch.CurrentRev
+		return nil
+	}
+	if err := d.accept("rk_unified", []byte(`{"after":{"domain":"pods","revision":1},"updated":"10.0"}`), "", emit, nil); err == nil || rev != 0 {
+		t.Fatalf("missing key treated as counter: %d %v", rev, err)
+	}
+	if err := d.accept("rk_unified", []byte(`{"after":{"domain":"pods","key":"\\x","revision":1},"updated":"10.0"}`), "", emit, nil); err != nil || rev != 1 {
+		t.Fatalf("counter initialization: %d %v", rev, err)
 	}
 }

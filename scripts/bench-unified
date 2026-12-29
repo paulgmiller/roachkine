@@ -21,7 +21,7 @@ if not os.getenv("KINE_COCKROACH_TEST_DSN"):
 # history test opens a new disposable database and never starts the feed.
 def variant(source):
     if args.variant == "no-index":
-        source = source.replace("INDEX rk_keys(domain,key) WHERE kind=2,", "")
+        source = source.replace("INDEX rk_keys(domain,key) WHERE key<>'',", "")
     return source
 
 

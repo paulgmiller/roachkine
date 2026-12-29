@@ -1,5 +1,25 @@
 # Unified MVCC experiments
 
+## Format 3 uses a two-column primary key
+
+The empty key holds the domain counter. The same revision column represents
+the last modification on each nonempty object key. The partial key index
+excludes counters. See [watch delivery and replay](watches.md).
+
+On millerbee, ran the mixed workload below three times on format 2
+(`f3dd5fe`), then three times on format 3, against one disposable vanilla
+CockroachDB v26.2.12 node with the same memory settings as below.
+Each run used 600 updates with a peer watch. Medians of per-run results:
+
+| Format | Writes/s | Write p99 ms | Peer watch p99 ms | GET p99 ms | Page + count p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 514.2 | 7.98 | 8.39 | 4.34 | 15.53 |
+| 3 | 525.5 | 6.80 | 7.04 | 3.85 | 13.28 |
+
+The 2.2% throughput difference is small for this short sequential test.
+The K3s replay and concurrent pagination exercise passed with the API
+server watch cache disabled, as did the native and endpoint race tests.
+
 ## Format 2 removes revision anchors
 
 Measured on millerbee with a single vanilla CockroachDB v26.2.12 node,

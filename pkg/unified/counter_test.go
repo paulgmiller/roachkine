@@ -66,7 +66,7 @@ func TestCounterLookup(t *testing.T) {
 			}
 			var mod int64
 			var actual string
-			if err := b.pool.QueryRow(ctx, "SELECT mod_revision,crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME "+stamp+" WHERE kind=2 AND domain=$1 AND key=$2", b.domain, []byte(key)).Scan(&mod, &actual); err != nil || mod != rev || compareHLC(actual, stamp) != 0 {
+			if err := b.pool.QueryRow(ctx, "SELECT revision,crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME "+stamp+" WHERE domain=$1 AND key=$2", b.domain, []byte(key)).Scan(&mod, &actual); err != nil || mod != rev || compareHLC(actual, stamp) != 0 {
 				t.Fatal(err, rev, mod, stamp, actual)
 			}
 		}
