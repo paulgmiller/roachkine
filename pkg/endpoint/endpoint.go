@@ -13,6 +13,7 @@ import (
 
 	"github.com/golang/protobuf/proto"
 	"github.com/paulgmiller/roachkine/pkg/cockroach"
+	"github.com/paulgmiller/roachkine/pkg/unified"
 
 	"github.com/paulgmiller/roachkine/pkg/server"
 	"github.com/paulgmiller/roachkine/pkg/tls"
@@ -63,7 +64,7 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 		}
 	}()
 
-	backend, err := cockroach.New(bctx, wg, &cockroach.Config{
+	backend, err := unified.New(bctx, wg, &cockroach.Config{
 		MetricsRegisterer:    config.MetricsRegisterer,
 		Endpoint:             config.Endpoint,
 		BackendTLSConfig:     config.BackendTLSConfig,

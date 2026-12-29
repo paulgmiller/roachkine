@@ -24,7 +24,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/native-kine" 5673427a1580f7285d7cfadd6613fc3583be5dea
           go build -C "$RUNNER_TEMP/native-kine" -o "$RUNNER_TEMP/original-kine" .
           echo "KINE_ORIGINAL_BINARY=$RUNNER_TEMP/original-kine" >> "$GITHUB_ENV"
-      - run: go test -race -count=1 -timeout=6m ./pkg/cockroach ./pkg/endpoint
+      - run: go test -race -count=1 -timeout=6m ./pkg/cockroach ./pkg/unified ./pkg/endpoint
         env:
           KINE_COCKROACH_TEST_DSN: postgres://root@localhost:26257/defaultdb?sslmode=disable
       - run: scripts/test-apiserver
