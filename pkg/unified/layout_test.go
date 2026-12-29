@@ -15,6 +15,27 @@ const benchDomain = "/registry/pods"
 const benchObject = 2
 const benchAnchor = 1
 
+// Zone preferences may take longer to converge than a short fixture load.
+// Wait for all the fixture's ranges, including secondary index spans.
+func settleLeases(t *testing.T, b *backend) {
+	t.Helper()
+	for range 15 {
+		const misplaced = "SELECT range_id FROM [SHOW RANGES FROM TABLE rk_unified WITH DETAILS] WHERE lease_holder<>1"
+		var moved int
+		if err := b.pool.QueryRow(t.Context(), "SELECT count(*) FROM ("+misplaced+")").Scan(&moved); err != nil {
+			t.Fatal(err)
+		}
+		if moved == 0 {
+			return
+		}
+		if _, err := b.pool.Exec(t.Context(), "ALTER RANGE RELOCATE LEASE TO 1 FOR "+misplaced); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatal("leases did not settle")
+}
+
 func checkLayout(t *testing.T, b *backend, phase string) {
 	t.Helper()
 	for _, key := range []string{"0,0,''", fmt.Sprintf("%d,2000000,''", benchAnchor), fmt.Sprintf("%d,0,'/registry/pods/bench/00000'", benchObject), fmt.Sprintf("%d,0,'/registry/pods/bench/09999'", benchObject)} {
@@ -23,6 +44,9 @@ func checkLayout(t *testing.T, b *backend, phase string) {
 			t.Fatal(err)
 		}
 		t.Log(phase, key, id, store)
+		if store != 1 {
+			t.Fatalf("unexpected leaseholder %d", store)
+		}
 	}
 }
 
@@ -55,6 +79,7 @@ func loadHistory(t *testing.T, b *backend, depth int) int64 {
 			t.Log("loaded", start+1000)
 		}
 	}
+	settleLeases(t, b)
 	return int64(depth + 10001)
 }
 
@@ -166,6 +191,7 @@ func TestLayoutCompaction(t *testing.T) {
 			db, _ := openDatabase(t, "", false)
 			b := scope(t, db, "pods")
 			head := loadHistory(t, b, 10000)
+			checkLayout(t, b, "before")
 			b.history = time.Nanosecond
 			for i := range 3 {
 				done := make(chan error, 1)
@@ -209,6 +235,7 @@ func TestLayoutCompaction(t *testing.T) {
 				slices.Sort(samples)
 				t.Logf("trial=%d lock=%t rate=%.2f p99=%.3f cleanup=5000", i, shared, 400/elapsed.Seconds(), float64(samples[395])/1e6)
 			}
+			checkLayout(t, b, "after")
 			var floor, actual int64
 			if e := b.pool.QueryRow(t.Context(), "SELECT c.revision,w.revision "+watermarks, benchDomain).Scan(&actual, &floor); e != nil || floor != 15000 || actual != head {
 				t.Fatal(e, floor, actual, head)

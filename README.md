@@ -1,16 +1,48 @@
-# RoachKine — explicit version experiment
+# RoachKine
 
-This branch serves the Kubernetes etcd v3 storage interface from explicit
-version rows in CockroachDB v26.2.x. Start it against a **fresh database**.
-Use a separate database for each schema. Startup rejects both the anchor format
-and the earlier two-table version format with `rk_domains`.
+RoachKine serves the Kubernetes etcd v3 storage interface on CockroachDB
+v26.2.x. **Fresh databases use unified MVCC.** The endpoint reopens
+existing `rk_versions` databases with the explicit-version driver. There
+is no automatic conversion. Use a separate empty database for experiments.
+Do not start different schema versions against the same new database.
+
+## Start a unified store
+
+Enable rangefeeds on the CockroachDB cluster with an administrator account.
+The service account needs permission to create and configure its tables and
+open sinkless changefeeds. Use the same registry prefix on every replica.
+
+```sql
+SET CLUSTER SETTING kv.rangefeed.enabled = true;
+```
 
 ```sh
 make build
 bin/roachkine --endpoint 'cockroach://user:password@host:26257/kubernetes?sslmode=verify-full'
 ```
 
-## CockroachDB table
+Each resource prefix owns a sequential revision counter. One serializable
+transaction updates the counter, changes the live key and records the key
+and operation at that revision. The anchor's committed timestamp pins
+historical LISTs to the correct CockroachDB snapshot. Watches pair object
+changes with anchors and replay by revision, including physical deletes.
+
+The `rk_unified` primary key is `(domain, kind, seq DESC, key)`. The four
+row kinds are counter, revision anchor, live object and compaction floor,
+in that order. New anchors sort next to the counter. One resource may
+still span several ranges. Cleanup locks the floor and removes at most
+500 expired anchors per transaction. CockroachDB reclaims object history.
+The default history window is one hour and the MVCC GC window is two
+hours. Unified endpoints can set `history-retention` and `gc-retention`
+as Go durations. GC must be at least twice the history window. Replicas
+must agree with the persisted settings.
+
+See the [unified implementation](pkg/unified) and
+[layout experiment results](docs/unified-layout.md). Older separate
+anchor tables, SQL-log and `rk_domains` formats require a fresh database.
+The following sections describe the earlier explicit-version experiment.
+
+## Existing explicit-version databases
 
 `rk_versions` stores creates, updates, and delete tombstones under the primary
 key `(domain, mod_revision)`. A domain is a resource prefix such as
@@ -21,7 +53,7 @@ the interval from `mod_revision` (inclusive) to `until_revision` (exclusive).
 Use the same `registry-prefix` on all instances serving a database.
 [Table and index definitions](pkg/cockroach/cockroach.go)
 
-## How it works
+### How explicit versions work
 
 A serializable write reads the newest row in the domain and inserts its
 successor. The first write uses revision 2. Concurrent writers can propose
@@ -140,6 +172,6 @@ comparisons remain open.
 
 ## Verification
 
-Run `go test ./...` for the default suite. Set `KINE_COCKROACH_TEST_DSN` to a PostgreSQL connection URL for a disposable CockroachDB v26.2.x cluster with rangefeeds enabled to run the native database tests with `go test -race ./pkg/cockroach ./pkg/endpoint`. Set `KINE_ORIGINAL_BINARY` to the pre-fork native executable to include the original-schema rejection check.
+Run `go test ./...` for the default suite. Set `KINE_COCKROACH_TEST_DSN` to a PostgreSQL connection URL for a disposable CockroachDB v26.2.x cluster with rangefeeds enabled to run the native database tests with `go test -race ./pkg/cockroach ./pkg/unified ./pkg/endpoint`. Set `KINE_ORIGINAL_BINARY` to the pre-fork native executable to include the original-schema rejection check.
 
 Run `scripts/test-apiserver` with `KINE_ENDPOINT` pointing at a disposable database using `registry-prefix=/`. The harness creates a database per fixture and exercises both single-instance and split-instance reads and writes. Six global-compaction tests and the WatchFromZero subtest are excluded. Destroy the disposable cluster after testing.
