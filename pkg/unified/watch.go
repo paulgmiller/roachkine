@@ -29,13 +29,11 @@ type subscription struct {
 }
 
 type cdcRow struct {
-	EventKey       string `json:"event_key"`
 	Kind           int    `json:"kind"`
 	Domain         string `json:"domain"`
 	Key            string `json:"key"`
 	Value          string `json:"value"`
 	Revision       int64  `json:"revision"`
-	Operation      string `json:"operation"`
 	CreateRevision int64  `json:"create_revision"`
 	ModRevision    int64  `json:"mod_revision"`
 	Version        int64  `json:"version"`
@@ -72,11 +70,12 @@ type pending struct {
 	size      int
 	timestamp string
 	domain    string
-	anchor    *cdcRow
+	counter   *cdcRow
 	object    *envelope
 }
 
 type decoder struct {
+	recent     *stampCache
 	pending    map[string]*pending
 	delivered  map[string]int64
 	timestamps map[string]string
@@ -94,18 +93,13 @@ func compareHLC(a, b string) int {
 	return x.Cmp(y)
 }
 
-// rewindHLC starts before the requested revision itself, rather than at its
-// predecessor anchor (which can be older than GC for an otherwise idle resource).
+// A changefeed cursor is exclusive. Step back exactly one logical tick.
 func rewindHLC(timestamp string) (string, error) {
-	if !hlcPattern.MatchString(timestamp) {
+	at := ticks(timestamp)
+	if at == nil || at.Sign() <= 0 {
 		return "", errors.New("invalid HLC timestamp")
 	}
-	wall, _, _ := strings.Cut(timestamp, ".")
-	n, ok := new(big.Int).SetString(wall, 10)
-	if !ok || n.Sign() <= 0 {
-		return "", errors.New("invalid HLC wall time")
-	}
-	return n.Sub(n, big.NewInt(1)).String() + ".0000000000", nil
+	return decimalHLC(at.Sub(at, big.NewInt(1))), nil
 }
 
 func (d *decoder) accept(topic string, value []byte, domain string, emit func(string, server.EventBatch) error, checkpoint func(string)) error {
@@ -132,16 +126,11 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 	if row == nil || (domain != "" && row.Domain != domain) {
 		return nil
 	}
-	// Anchor removal is metadata GC, never a Kubernetes delete event.
-	if row.Kind == 0 || row.Kind == 3 {
-		return nil
-	}
-	anchor := row.Kind == 1
-	if anchor {
-		if e.After == nil {
-			return nil
+	counter := row.Kind == 0
+	if counter {
+		if e.After == nil || row.Revision < 1 {
+			return errors.New("invalid counter change")
 		}
-		row.Key = row.EventKey
 	} else if row.Kind != 2 {
 		return fmt.Errorf("unexpected unified row kind %d", row.Kind)
 	}
@@ -149,7 +138,7 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 		return errors.New("changefeed omitted exact update timestamp")
 	}
 	// At-least-once delivery is per key, not per transaction: recovery may
-	// duplicate just the object or just the anchor. A complete contiguous
+	// duplicate just the object or just the counter. A complete contiguous
 	// transaction certifies all older changes in this resource, so discard
 	// either half independently instead of waiting for a duplicate partner.
 	if last := d.timestamps[row.Domain]; last != "" && compareHLC(e.Updated, last) <= 0 {
@@ -161,8 +150,11 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 		p = &pending{domain: row.Domain, timestamp: e.Updated}
 		d.pending[key] = p
 	}
-	if anchor {
-		p.anchor = row
+	if counter {
+		p.counter = row
+		if d.recent != nil {
+			d.recent.put(row.Domain, row.Revision, e.Updated)
+		}
 		if d.revisions[row.Domain] == nil {
 			d.revisions[row.Domain] = make(map[int64]*pending)
 		}
@@ -175,11 +167,11 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 	if d.bytes > maxPendingBytes {
 		return server.ErrGRPCUnhealthy
 	}
-	logrus.Tracef("COCKROACH CDC domain=%s topic=%s revision=%d modRevision=%d delivered=%d timestamp=%s anchor=%v object=%v", p.domain, topic, row.Revision, row.ModRevision, d.delivered[p.domain], p.timestamp, p.anchor != nil, p.object != nil)
-	// Every mutation writes exactly one object and one immutable anchor.
+	logrus.Tracef("COCKROACH CDC domain=%s topic=%s revision=%d modRevision=%d delivered=%d timestamp=%s counter=%v object=%v", p.domain, topic, row.Revision, row.ModRevision, d.delivered[p.domain], p.timestamp, p.counter != nil, p.object != nil)
+	// Every mutation writes exactly one object and one counter update.
 	// Once the pair is present, contiguous counter revisions establish order
 	// without waiting for a (potentially seconds-late) resolved timestamp.
-	if p.anchor != nil && p.anchor.Revision <= d.delivered[p.domain] && (p.object != nil || p.anchor.Operation == "init") {
+	if p.counter != nil && p.counter.Revision <= d.delivered[p.domain] && (p.object != nil || p.counter.Revision == 1) {
 		d.remove(p)
 		return nil
 	}
@@ -188,8 +180,8 @@ func (d *decoder) accept(topic string, value []byte, domain string, emit func(st
 
 func (d *decoder) remove(p *pending) {
 	delete(d.pending, p.domain+"\x00"+p.timestamp)
-	if p.anchor != nil {
-		delete(d.revisions[p.domain], p.anchor.Revision)
+	if p.counter != nil {
+		delete(d.revisions[p.domain], p.counter.Revision)
 	}
 	d.bytes -= p.size
 }
@@ -197,7 +189,7 @@ func (d *decoder) remove(p *pending) {
 func (d *decoder) drain(domain string, emit func(string, server.EventBatch) error) error {
 	for {
 		p := d.revisions[domain][d.delivered[domain]+1]
-		if p == nil || (p.anchor.Operation != "init" && p.object == nil) {
+		if p == nil || (p.counter.Revision != 1 && p.object == nil) {
 			return nil
 		}
 		batch, err := p.batch()
@@ -207,22 +199,19 @@ func (d *decoder) drain(domain string, emit func(string, server.EventBatch) erro
 		if err := emit(domain, batch); err != nil {
 			return err
 		}
-		d.delivered[domain] = p.anchor.Revision
+		d.delivered[domain] = p.counter.Revision
 		d.timestamps[domain] = p.timestamp
 		d.remove(p)
 	}
 }
 
 func (p *pending) batch() (server.EventBatch, error) {
-	a := p.anchor
+	a := p.counter
 	batch := server.EventBatch{CurrentRev: a.Revision}
-	if a.Operation == "init" {
+	if a.Revision == 1 {
 		return batch, nil
 	}
-	if a.Operation != "create" && a.Operation != "update" && a.Operation != "delete" {
-		return batch, errors.New("unknown anchor operation")
-	}
-	event := &server.Event{Create: a.Operation == "create", Delete: a.Operation == "delete"}
+	event := &server.Event{Create: p.object.Before == nil, Delete: p.object.After == nil}
 	if p.object.Before != nil {
 		var err error
 		event.PrevKV, err = p.object.Before.kv()
@@ -247,12 +236,11 @@ func (p *pending) batch() (server.EventBatch, error) {
 			return batch, err
 		}
 		if event.KV.ModRevision != a.Revision {
-			return batch, errors.New("object/anchor revision mismatch")
+			return batch, errors.New("object/counter revision mismatch")
 		}
 	}
-	key, err := bytesValue(a.Key)
-	if err != nil || len(key) == 0 || !bytes.Equal(key, []byte(event.KV.Key)) {
-		return batch, errors.New("object/anchor key mismatch")
+	if event.KV.Key == "" || (event.PrevKV != nil && (event.PrevKV.Key != event.KV.Key || event.PrevKV.ModRevision >= a.Revision)) || (!event.Delete && event.Create != (event.KV.CreateRevision == a.Revision)) {
+		return batch, errors.New("inconsistent object change")
 	}
 	batch.Events = []*server.Event{event}
 	return batch, nil
@@ -267,14 +255,14 @@ func (d *decoder) flush(resolved string, emit func(string, server.EventBatch) er
 	}
 	sort.Slice(ready, func(i, j int) bool { return compareHLC(ready[i].timestamp, ready[j].timestamp) < 0 })
 	for _, p := range ready {
-		if p.anchor == nil {
-			return errors.New("resolved object change has no revision anchor")
+		if p.counter == nil {
+			return errors.New("resolved object change has no revision counter")
 		}
-		if p.anchor.Revision > d.delivered[p.domain] {
+		if p.counter.Revision > d.delivered[p.domain] {
 			if err := d.drain(p.domain, emit); err != nil {
 				return err
 			}
-			if p.anchor.Revision > d.delivered[p.domain] {
+			if p.counter.Revision > d.delivered[p.domain] {
 				return errors.New("resolved frontier contains an incomplete resource revision")
 			}
 		}
@@ -289,7 +277,7 @@ func (d *decoder) flush(resolved string, emit func(string, server.EventBatch) er
 }
 
 // feed uses a dedicated SQL connection; long-lived streams never exhaust the
-// request pool. resolved frontiers certify complete object/anchor transactions.
+// request pool. resolved frontiers certify complete object/counter transactions.
 func (s *store) feed(ctx context.Context, cursor, end, domain string, emit func(string, server.EventBatch) error, checkpoint func(string)) error {
 	if !hlcPattern.MatchString(cursor) || (end != "" && !hlcPattern.MatchString(end)) {
 		return errors.New("invalid changefeed cursor")
@@ -308,6 +296,9 @@ func (s *store) feed(ctx context.Context, cursor, end, domain string, emit func(
 	}
 	defer conn.Close(context.Background())
 	d := newDecoder()
+	if end == "" {
+		d.recent = &s.recent
+	}
 	// Establish the revision baseline at the exact changefeed cursor. A
 	// SQL read of the latest counters here would skip concurrent mutations.
 	baselineQuery := `SELECT domain,revision FROM rk_unified AS OF SYSTEM TIME ` + cursor + " WHERE kind=0"
@@ -539,10 +530,11 @@ func (b *backend) Watch(ctx context.Context, revision int64) server.WatchResult 
 	unsubscribe := func() { b.mu.Lock(); b.subs.remove(sub); b.mu.Unlock() }
 	// Registration precedes the read so a concurrent commit is either in
 	// the snapshot or queued for this subscriber. Read the replay boundary
-	// and both watermarks at one serializable statement timestamp.
-	var end string
-	var current, compact int64
-	err := b.pool.QueryRow(ctx, `SELECT c.revision,w.revision,cluster_logical_timestamp()::STRING `+watermarks, b.domain).Scan(&current, &compact, &end)
+	// and counter at one serializable statement timestamp.
+	b.metrics.WithLabelValues("watch_start").Inc()
+	var h head
+	err := h.read(ctx, b.pool, b.domain)
+	current, end := h.revision, h.now
 	wr.CurrentRevision = current
 	if err != nil {
 		unsubscribe()
@@ -551,17 +543,13 @@ func (b *backend) Watch(ctx context.Context, revision int64) server.WatchResult 
 	if revision == 0 {
 		revision = current + 1
 	}
-	if revision <= compact {
-		unsubscribe()
-		return fail(server.ErrCompacted)
-	}
 	var cursor string
 	// If the shared feed had not published the requested revision when we
 	// subscribed, every needed change will arrive through this subscription.
 	// Avoid opening a historical feed merely because a concurrent write
 	// became visible to the SQL snapshot before its changefeed notification.
 	if revision <= current && revision <= published {
-		timestamp, e := b.anchorTime(ctx, revision)
+		timestamp, e := b.resolve(ctx, h, revision, "watch")
 		if e != nil {
 			unsubscribe()
 			return fail(e)

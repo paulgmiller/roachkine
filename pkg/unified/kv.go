@@ -106,8 +106,8 @@ func (b *backend) mutate(ctx context.Context, key string, value []byte, expected
 		// Keep lock acquisition ahead of the object read, without waiting
 		// for a second round trip while holding the resource lock.
 		var reads pgx.Batch
-		reads.Queue("SELECT revision FROM rk_unified WHERE kind=0 AND seq=0 AND key='' AND domain=$1 FOR UPDATE", domain)
-		reads.Queue("SELECT "+b.columns(false)+" FROM rk_unified WHERE kind=2 AND seq=0 AND domain=$1 AND key=$2", domain, []byte(key))
+		reads.Queue("SELECT revision FROM rk_unified WHERE kind=0 AND key='' AND domain=$1 FOR UPDATE", domain)
+		reads.Queue("SELECT "+b.columns(false)+" FROM rk_unified WHERE kind=2 AND domain=$1 AND key=$2", domain, []byte(key))
 		results := tx.SendBatch(ctx, &reads)
 		if err := results.QueryRow().Scan(&rev); err != nil {
 			_ = results.Close()
@@ -139,10 +139,10 @@ func (b *backend) mutate(ctx context.Context, key string, value []byte, expected
 			return errors.New("resource revision exhausted")
 		}
 		rev++
-		writes.Queue(`UPDATE rk_unified SET revision=$2 WHERE kind=0 AND seq=0 AND key='' AND domain=$1`, domain, rev)
+		writes.Queue(`UPDATE rk_unified SET revision=$2 WHERE kind=0 AND key='' AND domain=$1`, domain, rev)
 		if op == "delete" {
 			kv = old
-			writes.Queue(`DELETE FROM rk_unified WHERE kind=2 AND seq=0 AND domain=$1 AND key=$2`, domain, []byte(key))
+			writes.Queue(`DELETE FROM rk_unified WHERE kind=2 AND domain=$1 AND key=$2`, domain, []byte(key))
 		} else {
 			create, version := rev, int64(1)
 			if exists {
@@ -152,7 +152,6 @@ func (b *backend) mutate(ctx context.Context, key string, value []byte, expected
 			 VALUES ($1,2,$2,$3,$4,$5,$6,$7,CASE WHEN $7::INT8>0 THEN now()+$7*INTERVAL '1 second' ELSE NULL END)`, domain, []byte(key), value, create, rev, version, lease)
 			kv = &server.KeyValue{Key: key, Value: value, CreateRevision: create, ModRevision: rev, Version: version, Lease: lease}
 		}
-		writes.Queue(`INSERT INTO rk_unified(domain,kind,seq,revision,event_key,operation) VALUES ($1,1,$2,$2,$3,$4)`, domain, rev, []byte(key), op)
 		err = tx.SendBatch(ctx, &writes).Close()
 		ok = err == nil
 		return err
@@ -180,33 +179,17 @@ func (b *backend) Delete(ctx context.Context, key string, revision int64) (int64
 	return b.mutate(ctx, key, nil, revision, 0, "delete")
 }
 
-// anchorTime must be called after the writing transaction has committed. The
-// hidden MVCC timestamp inside that transaction may still be provisional.
-func (b *backend) anchorTime(ctx context.Context, revision int64) (string, error) {
-	var timestamp string
-	err := b.pool.QueryRow(ctx, `SELECT crdb_internal_mvcc_timestamp::STRING FROM rk_unified WHERE kind=1 AND domain=$1 AND seq=$2 AND key=''`, b.domain, revision).Scan(&timestamp)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", server.ErrCompacted
-	}
-	if err != nil {
-		return "", translate(err)
-	}
-	if !hlcPattern.MatchString(timestamp) {
-		return "", errors.New("invalid database HLC timestamp")
-	}
-	return timestamp, nil
-}
-
 // snapshot returns a transaction pinned to exactly one resource revision. For
 // an idle resource the current state can be read now, even if its last mutation
-// predates the GC window. Later mutations map back to the exact anchor time.
+// predates the GC window. Later mutations map back to the exact counter commit.
 func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64, error) {
 	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, 0, err
 	}
-	var current, compact int64
-	err = tx.QueryRow(ctx, `SELECT c.revision,w.revision `+watermarks, b.domain).Scan(&current, &compact)
+	var h head
+	err = h.read(ctx, tx, b.domain)
+	current := h.revision
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		return nil, 0, err
@@ -219,10 +202,7 @@ func (b *backend) snapshot(ctx context.Context, requested int64) (pgx.Tx, int64,
 		return tx, current, nil
 	}
 	_ = tx.Rollback(ctx)
-	if requested <= compact {
-		return nil, current, server.ErrCompacted
-	}
-	timestamp, err := b.anchorTime(ctx, requested)
+	timestamp, err := b.resolve(ctx, h, requested, "read")
 	if err != nil {
 		return nil, current, err
 	}
@@ -251,6 +231,7 @@ func (b *backend) readScope(ctx context.Context, key, end string) (*backend, err
 
 func (b *backend) Get(ctx context.Context, key string, revision int64, keysOnly bool) (int64, *server.KeyValue, error) {
 	if revision == 0 {
+		b.metrics.WithLabelValues("read_get").Inc()
 		scoped, err := b.readScope(ctx, key, "")
 		if err != nil {
 			return 0, nil, err
@@ -276,9 +257,9 @@ func (b *backend) getLatest(ctx context.Context, key string, keysOnly bool) (int
 	kv := &server.KeyValue{Key: key}
 	const fields = ", o.key IS NOT NULL, "
 	const tail = ", coalesce(o.create_revision,0), coalesce(o.version,0), coalesce(o.lease,0) "
-	const join = " LEFT JOIN rk_unified AS o ON o.kind=2 AND o.seq=0 AND o.domain=$1 AND o.key="
+	const join = " LEFT JOIN rk_unified AS o ON o.kind=2 AND o.domain=$1 AND o.key="
 	var err error
-	query := "SELECT d.revision, coalesce(o.mod_revision,0)" + fields + value + tail + "FROM rk_unified AS d" + join + "$2 WHERE d.kind=0 AND d.seq=0 AND d.key='' AND d.domain=$1"
+	query := "SELECT d.revision, coalesce(o.mod_revision,0)" + fields + value + tail + "FROM rk_unified AS d" + join + "$2 WHERE d.kind=0 AND d.key='' AND d.domain=$1"
 	err = b.pool.QueryRow(ctx, query, b.domain, []byte(key)).Scan(&current, &kv.ModRevision, &found, &kv.Value, &kv.CreateRevision, &kv.Version, &kv.Lease)
 	if err != nil || !found {
 		return current, nil, translate(err)
@@ -294,6 +275,7 @@ func rangeSQL(key, end string) (string, []any) {
 }
 
 func (b *backend) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
+	b.metrics.WithLabelValues("read_list").Inc()
 	b, err := b.readScope(ctx, key, end)
 	if err != nil {
 		return 0, nil, err
@@ -327,6 +309,7 @@ func (b *backend) listOnce(ctx context.Context, key, end string, limit, revision
 }
 
 func (b *backend) Count(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
+	b.metrics.WithLabelValues("read_count").Inc()
 	b, err := b.readScope(ctx, key, end)
 	if err != nil {
 		return 0, 0, err
@@ -339,11 +322,11 @@ func (b *backend) Count(ctx context.Context, key, end string, revision int64) (i
 func (b *backend) countOnce(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
 	where, args := rangeSQL(key, end)
 	args = append([]any{b.domain}, args...)
-	countSQL := "SELECT count(*) FROM rk_unified WHERE kind=2 AND seq=0 AND domain=$1 AND " + where
+	countSQL := "SELECT count(*) FROM rk_unified WHERE kind=2 AND domain=$1 AND " + where
 	var count int64
 	// Pagination requests a count pinned to the revision just listed. Only
 	// use this statement if that revision is still current at its snapshot.
-	query := "SELECT revision, (" + countSQL + ") FROM rk_unified WHERE kind=0 AND seq=0 AND key='' AND domain=$1"
+	query := "SELECT revision, (" + countSQL + ") FROM rk_unified WHERE kind=0 AND key='' AND domain=$1"
 	if revision > 0 {
 		args = append(args, revision)
 		query += fmt.Sprintf(" AND revision=$%d", len(args))
@@ -367,7 +350,7 @@ func (b *backend) listSQL(key, end string, limit int64, keysOnly bool) (string, 
 	where, args := rangeSQL(key, end)
 	args = append([]any{b.domain}, args...)
 	cols := b.columns(keysOnly)
-	query := `SELECT ` + cols + ` FROM rk_unified WHERE kind=2 AND seq=0 AND domain=$1 AND ` + where + ` ORDER BY key`
+	query := `SELECT ` + cols + ` FROM rk_unified WHERE kind=2 AND domain=$1 AND ` + where + ` ORDER BY key`
 	if limit > 0 {
 		args = append(args, limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -407,6 +390,7 @@ func (b *backend) startList(ctx context.Context, revision int64, query string, a
 }
 
 func (b *backend) ListStream(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) server.ListResult {
+	b.metrics.WithLabelValues("read_stream").Inc()
 	kvc, errc := make(chan *server.KeyValue), make(chan error, 1)
 	fail := func(rev int64, err error) server.ListResult {
 		errc <- translate(err)

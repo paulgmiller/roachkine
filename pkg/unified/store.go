@@ -52,6 +52,7 @@ type store struct {
 	watchLag   prometheus.Gauge
 	buffered   prometheus.Gauge
 	domains    sync.Map
+	recent     stampCache
 }
 
 type backend struct {
@@ -98,7 +99,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *Config) (server.Backend, 
 	if err != nil {
 		return nil, errors.New("invalid cockroach connection configuration")
 	}
-	// Native counter/anchor ordering requires serializable isolation even
+	// Native counter/object ordering requires serializable isolation even
 	// when an operator or connection URL selects a weaker SQL default.
 	pc.ConnConfig.RuntimeParams["default_transaction_isolation"] = "serializable"
 	tls, err := cfg.BackendTLSConfig.ClientConfig()
@@ -209,27 +210,24 @@ func (s *store) setup(ctx context.Context) error {
 	if !supported {
 		return errors.New("original anchor format requires a fresh database; migration is not supported")
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO kine_crdb_settings VALUES(1,1,$1,$2,$3) ON CONFLICT DO NOTHING`, s.registry, s.history.Seconds(), s.gc.Seconds()); err != nil {
+	if _, err := s.pool.Exec(ctx, `INSERT INTO kine_crdb_settings VALUES(1,2,$1,$2,$3) ON CONFLICT DO NOTHING`, s.registry, s.history.Seconds(), s.gc.Seconds()); err != nil {
 		return err
 	}
 	var matches bool
-	if err := s.pool.QueryRow(ctx, `SELECT unified_format=1 AND registry=$1 AND history_seconds=$2 AND gc_seconds=$3 FROM kine_crdb_settings WHERE id=1`, s.registry, s.history.Seconds(), s.gc.Seconds()).Scan(&matches); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT unified_format=2 AND registry=$1 AND history_seconds=$2 AND gc_seconds=$3 FROM kine_crdb_settings WHERE id=1`, s.registry, s.history.Seconds(), s.gc.Seconds()).Scan(&matches); err != nil {
 		return err
 	}
 	if !matches {
 		return errors.New("unified format, registry or retention mismatch")
 	}
-	// Kind 0 is the counter, 1 the newest-first anchors, 2 the live keys,
-	// and 3 the compaction floor. Metadata always uses the empty primary key.
-	// The affected key is payload on anchors so each revision has one slot.
+	// Kind 0 is the resource counter. Kind 2 holds live keys.
 	if _, err := s.pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS rk_unified (
- domain STRING NOT NULL, kind INT NOT NULL, seq INT NOT NULL DEFAULT 0, key BYTES NOT NULL DEFAULT '',
- revision INT8, operation STRING, event_key BYTES, value BYTES, create_revision INT8,
+ domain STRING NOT NULL, kind INT NOT NULL, key BYTES NOT NULL DEFAULT '',
+ revision INT8, born DECIMAL, value BYTES, create_revision INT8,
  mod_revision INT8, version INT8, lease INT8, expires_at TIMESTAMPTZ,
- PRIMARY KEY(domain,kind,seq DESC,key),
+ PRIMARY KEY(domain,kind,key),
  INDEX rk_keys(domain,key) WHERE kind=2,
- INDEX rk_expiry(expires_at) WHERE expires_at IS NOT NULL,
- INDEX rk_floors(domain) WHERE kind=3
+ INDEX rk_expiry(expires_at) WHERE expires_at IS NOT NULL
  )`); err != nil {
 		return err
 	}
@@ -243,9 +241,6 @@ func (s *store) setup(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, "ALTER TABLE rk_unified SET (schema_locked=true)")
 	return err
 }
-
-const watermarks = ` FROM rk_unified c JOIN rk_unified w ON w.domain=c.domain AND w.kind=3 AND w.seq=0 AND w.key=''
- WHERE c.domain=$1 AND c.kind=0 AND c.seq=0 AND c.key=''`
 
 func (b *backend) Start(ctx context.Context) error {
 	if b.domain != "" {
@@ -347,14 +342,8 @@ func (b *backend) ensure(ctx context.Context, domain string) error {
 	if _, ok := b.domains.Load(domain); ok {
 		return nil
 	}
-	// The anchor and domain must be created together, including for an empty
-	// resource first encountered by a list or watch.
 	err := b.retry(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `INSERT INTO rk_unified(domain,kind,revision) VALUES ($1,0,1) ON CONFLICT DO NOTHING`, domain)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO rk_unified(domain,kind,seq,revision,operation) VALUES ($1,1,1,1,'init'),($1,3,0,0,NULL)`, domain)
+		_, err := tx.Exec(ctx, `INSERT INTO rk_unified(domain,kind,revision,born) VALUES ($1,0,1,cluster_logical_timestamp()) ON CONFLICT DO NOTHING`, domain)
 		return err
 	})
 	if err == nil {
@@ -368,7 +357,7 @@ func (b *backend) CurrentRevision(ctx context.Context) (int64, error) {
 		return 0, nil
 	} // no synthetic global revision
 	var rev int64
-	err := b.pool.QueryRow(ctx, `SELECT revision FROM rk_unified WHERE kind=0 AND seq=0 AND key='' AND domain=$1`, b.domain).Scan(&rev)
+	err := b.pool.QueryRow(ctx, `SELECT revision FROM rk_unified WHERE kind=0 AND key='' AND domain=$1`, b.domain).Scan(&rev)
 	return rev, err
 }
 
@@ -383,8 +372,6 @@ func (b *backend) DbSize(ctx context.Context) (int64, error) {
 func (b *backend) maintenance(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	lastPrune := time.Now()
-	pruneInterval := max(time.Second, min(30*time.Second, b.history/2))
 	for {
 		select {
 		case <-ctx.Done():
@@ -393,12 +380,6 @@ func (b *backend) maintenance(ctx context.Context) {
 		}
 		if err := b.expire(ctx); err != nil && ctx.Err() == nil {
 			logrus.Warnf("cockroach TTL: %v", err)
-		}
-		if time.Since(lastPrune) >= pruneInterval {
-			if err := b.prune(ctx); err != nil && ctx.Err() == nil {
-				logrus.Warnf("cockroach retention: %v", err)
-			}
-			lastPrune = time.Now()
 		}
 	}
 }
@@ -433,62 +414,4 @@ func (b *backend) expire(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func (b *backend) prune(ctx context.Context) error {
-	rows, err := b.pool.Query(ctx, "SELECT domain FROM rk_unified WHERE kind=3")
-	if err != nil {
-		return err
-	}
-	domains, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
-	for _, domain := range domains {
-		for {
-			n, err := b.pruneBatch(ctx, domain)
-			if err != nil {
-				return err
-			}
-			if n < pruneLimit {
-				break
-			}
-		}
-	}
-	return nil
-}
-
-const pruneLimit = 500
-
-// Only lock the watermark. Anchors are immutable and ordered by commit
-// within a domain. Bound the oldest-first scan even when nothing has aged out.
-func (b *backend) pruneBatch(ctx context.Context, domain string) (int64, error) {
-	var n int64
-	err := b.retry(ctx, func(tx pgx.Tx) error {
-		var err error
-		n, err = pruneTx(ctx, tx, domain, b.history)
-		return err
-	})
-	return n, err
-}
-func pruneTx(ctx context.Context, tx pgx.Tx, domain string, history time.Duration) (int64, error) {
-	var floor, next int64
-	if err := tx.QueryRow(ctx, `SELECT revision FROM rk_unified WHERE domain=$1 AND kind=3 AND seq=0 AND key='' FOR UPDATE`, domain).Scan(&floor); err != nil {
-		return 0, err
-	}
-	if err := tx.QueryRow(ctx, `SELECT coalesce(max(seq),$2) FROM (
- SELECT seq,crdb_internal_mvcc_timestamp AS stamp FROM rk_unified
- WHERE domain=$1 AND kind=1 AND seq>$2 ORDER BY seq ASC LIMIT $3
- ) WHERE stamp < ((extract(epoch FROM now())-$4)*1e9)::DECIMAL`, domain, floor, pruneLimit, history.Seconds()).Scan(&next); err != nil {
-		return 0, err
-	}
-	n := next - floor
-	if n == 0 {
-		return 0, nil
-	}
-	if _, err := tx.Exec(ctx, `UPDATE rk_unified SET revision=$2 WHERE domain=$1 AND kind=3 AND seq=0 AND key=''`, domain, next); err != nil {
-		return 0, err
-	}
-	_, err := tx.Exec(ctx, `DELETE FROM rk_unified WHERE domain=$1 AND kind=1 AND seq>=$2 AND seq<$3`, domain, floor, next)
-	return n, err
 }

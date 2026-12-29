@@ -114,7 +114,7 @@ func TestNativeMVCCAndIndependentCounters(t *testing.T) {
 	if err != nil || old == nil || string(old.Value) != "first" {
 		t.Fatalf("historical read: %+v %v", old, err)
 	}
-	oldTime, err := scope(t, b, "pods").anchorTime(ctx, rev)
+	oldTime, err := lookupTime(t, scope(t, b, "pods"), rev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestNativeMVCCAndIndependentCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	if compareHLC(oldTime, objectTime) != 0 {
-		t.Fatalf("anchor/object timestamps differ: %s %s", oldTime, objectTime)
+		t.Fatalf("counter/object timestamps differ: %s %s", oldTime, objectTime)
 	}
 	other, err := b.Create(ctx, "/registry/deployments/default/a", []byte("independent"), 0)
 	if err != nil || other != 2 {
@@ -236,9 +236,6 @@ func TestNativeRetentionAndTTL(t *testing.T) {
 		t.Fatalf("TTL did not expire: %+v %v", kv, err)
 	}
 	time.Sleep(2200 * time.Millisecond)
-	if err := b.prune(t.Context()); err != nil {
-		t.Fatal(err)
-	}
 	_, _, err = b.Get(t.Context(), key, rev, false)
 	if !errors.Is(err, server.ErrCompacted) {
 		t.Fatalf("expired revision: %v", err)
@@ -273,9 +270,9 @@ func TestDecoderRequiresCompletePairAndCorrelatesDelete(t *testing.T) {
 	before := &cdcRow{Kind: 2, Domain: "pods", Key: `\x61`, Value: `\x76`, CreateRevision: 2, ModRevision: 3, Version: 2}
 	accept("rk_unified", envelope{Before: before, Updated: "100.0000000001"})
 	if len(batches) != 0 {
-		t.Fatal("emitted before anchor arrived")
+		t.Fatal("emitted before counter arrived")
 	}
-	accept("rk_unified", envelope{After: &cdcRow{Kind: 1, Domain: "pods", EventKey: `\x61`, Revision: 4, Operation: "delete"}, Updated: "100.0000000001"})
+	accept("rk_unified", envelope{After: &cdcRow{Kind: 0, Domain: "pods", Revision: 4}, Updated: "100.0000000001"})
 	accept("", envelope{Resolved: "100.0000000000"})
 	accept("", envelope{Resolved: "100.0000000001"})
 	if len(batches) != 1 || batches[0].Events[0].KV.ModRevision != 4 || batches[0].Events[0].PrevKV.ModRevision != 3 {
@@ -290,7 +287,7 @@ func TestDecoderRequiresCompletePairAndCorrelatesDelete(t *testing.T) {
 	}
 	// A recovery can re-emit an entire transaction; it must not deliver twice.
 	accept("rk_unified", envelope{Before: before, Updated: "100.0000000001"})
-	accept("rk_unified", envelope{After: &cdcRow{Kind: 1, Domain: "pods", Revision: 4, Operation: "delete"}, Updated: "100.0000000001"})
+	accept("rk_unified", envelope{After: &cdcRow{Kind: 0, Domain: "pods", Revision: 4}, Updated: "100.0000000001"})
 	accept("", envelope{Resolved: "100.0000000001"})
 	if len(batches) != 1 {
 		t.Fatal("duplicate delivery")
@@ -314,7 +311,7 @@ func TestDecoderOrdersIndependentResourcesWithoutWaitingForResolved(t *testing.T
 		}
 	}
 	pair := func(domain string, rev int64, ts string) {
-		accept("rk_unified", envelope{After: &cdcRow{Kind: 1, Domain: domain, Revision: rev, EventKey: `\x61`, Operation: "create"}, Updated: ts})
+		accept("rk_unified", envelope{After: &cdcRow{Kind: 0, Domain: domain, Revision: rev}, Updated: ts})
 		accept("rk_unified", envelope{After: &cdcRow{Kind: 2, Domain: domain, Key: `\x61`, Value: `\x76`, CreateRevision: rev, ModRevision: rev, Version: 1}, Updated: ts})
 	}
 	pair("pods", 3, "100.0000000002")
@@ -348,7 +345,7 @@ func TestNativeResourceLocksAndConcurrentCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT revision FROM rk_unified WHERE kind=0 AND seq=0 AND key='' AND domain='/registry/pods' FOR UPDATE`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT revision FROM rk_unified WHERE kind=0 AND key='' AND domain='/registry/pods' FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
 	independentCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -533,7 +530,7 @@ func TestDecoderCheckpointsOnlyCompleteFrontiers(t *testing.T) {
 	}
 }
 
-func TestNativeStaleCASLeavesNoAnchor(t *testing.T) {
+func TestNativeStaleCASPreservesCounter(t *testing.T) {
 	db, _ := testBackend(t, "")
 	ctx := t.Context()
 	const key = "/registry/pods/default/guard"
@@ -551,15 +548,14 @@ func TestNativeStaleCASLeavesNoAnchor(t *testing.T) {
 			t.Fatalf("stale %s: %d %+v %t %v", k, r, kv, ok, err)
 		}
 	}
-	var head, maxAnchor, count, mod, version, lease int64
+	var head, count, mod, version, lease int64
 	var data []byte
 	err = db.pool.QueryRow(ctx, `SELECT d.revision, o.mod_revision, o.version, o.lease, o.value,
- (SELECT max(revision) FROM rk_unified WHERE kind=1 AND domain=d.domain),
- (SELECT count(*) FROM rk_unified WHERE kind=1 AND domain=d.domain)
+ (SELECT count(*) FROM rk_unified WHERE domain=d.domain)
  FROM rk_unified d JOIN rk_unified o USING(domain)
- WHERE d.kind=0 AND o.kind=2 AND d.domain='/registry/pods' AND o.key=$1`, []byte(key)).Scan(&head, &mod, &version, &lease, &data, &maxAnchor, &count)
-	if err != nil || head != next || mod != next || version != 2 || lease != 60 || string(data) != "v2" || maxAnchor != next || count != 3 {
-		t.Fatalf("head=%d mod=%d version=%d lease=%d value=%q anchor=%d count=%d err=%v", head, mod, version, lease, data, maxAnchor, count, err)
+ WHERE d.kind=0 AND o.kind=2 AND d.domain='/registry/pods' AND o.key=$1`, []byte(key)).Scan(&head, &mod, &version, &lease, &data, &count)
+	if err != nil || head != next || mod != next || version != 2 || lease != 60 || string(data) != "v2" || count != 2 {
+		t.Fatalf("head=%d mod=%d version=%d lease=%d value=%q count=%d err=%v", head, mod, version, lease, data, count, err)
 	}
 }
 

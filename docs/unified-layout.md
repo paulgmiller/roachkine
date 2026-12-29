@@ -1,5 +1,73 @@
 # Unified MVCC experiments
 
+## Format 2 removes revision anchors
+
+Measured on millerbee with a single vanilla CockroachDB v26.2.12 node,
+3 GiB in-memory storage, 384 MiB each of SQL memory and cache, rangefeeds
+enabled and a 100 ms closed timestamp target. This is a short local test.
+It does not estimate production traffic or replicated throughput.
+
+### How often does a request need history?
+
+K3s v1.35.4 started with a fresh database, created, patched and deleted a
+ConfigMap and replayed changes starting at its creation. After this smoke
+test we created ten more ConfigMaps, patched one twenty times and ran ten
+lists with chunk size two concurrently with those patches. Each row covers
+startup through the end of the exercise, including background controllers.
+
+| API server watch cache | Historical reads / storage reads | Historical replays / watch starts | SQL searches for a timestamp |
+| --- | ---: | ---: | ---: |
+| Enabled | 0 / 609 | 0 / 61 | 0 |
+| Disabled | 13 / 728 | 1 / 118 | 0 |
+
+With the API cache disabled, all 13 historical reads occurred in the
+160 reads after the smoke test (8.1%). The shared changefeed supplied
+the timestamps for all 14 lookups. The API server and RoachKine caches
+are independent. Storage reads are GET, LIST, streaming LIST and COUNT
+calls, including pagination counts. A continuing watch delivers many
+events per start. Neither count is a count of kubectl commands.
+
+Run with the local image built and a disposable database container:
+
+```sh
+RK_LOOKUP_TEST=true scripts/test-k3s crdb
+RK_LOOKUP_TEST=false scripts/test-k3s crdb
+scripts/bench-unified lookup
+go test ./pkg/unified -run '^$' -bench '^BenchmarkNativeMixed$' -benchtime=600x -count=3
+```
+
+The last two commands need `KINE_COCKROACH_TEST_DSN`. The lookup test
+samples 100 prior revisions from 1,024 writes and checks each returned
+timestamp against the object's actual MVCC commit. With the head already
+read, cold p50/p99 was 3.623/6.005 ms. Repeating the same requests from
+the timestamp cache took 7.4/23.6 microseconds. These measurements exclude
+the actual GET, LIST or replay. Cold searches remain relevant after a
+restart or eviction, when the feed lags, or for infrequently used history.
+
+### Mixed workload
+
+Three runs per version in order new, old, old, new, new, old. Each run
+used four concurrent writers, 600 updates, 600 peer GETs, 75 pages and
+75 counts pinned to those pages. A peer watch checked every mutation.
+The table gives medians of per-run results. Latencies are milliseconds.
+
+| Version | Writes/s | Write p99 | Watch p99 | GET p99 | Page + count p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| c41f94c | 466.4 | 9.43 | 9.99 | 4.60 | 14.94 |
+| Format 2 | 506.9 | 7.27 | 7.56 | 4.00 | 15.69 |
+
+The pinned counts needed an older revision 43, 44 and 45 times, or
+132 of 225 counts (58.7%) and 132 of 2,250 total reads (5.9%).
+All hit the timestamp cache. Throughput rose 8.7%. Page p99 moved
+up 5.1% with only 75 samples per run and substantial variation.
+An earlier exploratory run overlapped K3s and is excluded from this
+comparison. It recorded 131 cache hits and no searches over 2,250 reads.
+
+## Archived format 1 experiments
+
+The remaining results and command variants refer to commit `c41f94c`.
+The format 2 measurements above supersede its schema recommendations.
+
 ## Setup
 
 Ran on millerbee with vanilla CockroachDB v26.2.12 and three replicated

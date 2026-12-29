@@ -11,7 +11,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 pkg = root / "pkg/unified"
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("variant", choices=("current", "ascending", "no-index", "no-anchor", "compaction", "lookup"))
+parser.add_argument("variant", choices=("current", "no-index", "lookup"))
 parser.add_argument("--million", action="store_true", help="seed a million changes before the history test")
 args = parser.parse_args()
 if not os.getenv("KINE_COCKROACH_TEST_DSN"):
@@ -20,21 +20,8 @@ if not os.getenv("KINE_COCKROACH_TEST_DSN"):
 # Keep incompatible experimental formats out of the server binary. The
 # history test opens a new disposable database and never starts the feed.
 def variant(source):
-    if args.variant == "ascending":
-        for before, after in [
-            ("kind=1", "kind=TEMP"), ("kind=2", "kind=1"), ("kind=TEMP", "kind=2"),
-            ("seq DESC,key", "seq ASC,key"),
-            ("($1,1,1,1,", "($1,2,1,1,"),
-            ("($1,2,$2,$3,$4,$5,$6,$7", "($1,1,$2,$3,$4,$5,$6,$7"),
-            ("($1,1,$2,$2,$3,$4)", "($1,2,$2,$2,$3,$4)"),
-            ("benchObject = 2", "benchObject = 1"), ("benchAnchor = 1", "benchAnchor = 2"),
-        ]:
-            source = source.replace(before, after)
-    elif args.variant == "no-index":
+    if args.variant == "no-index":
         source = source.replace("INDEX rk_keys(domain,key) WHERE kind=2,", "")
-    elif args.variant == "no-anchor":
-        source = "".join(line for line in source.splitlines(True)
-                         if "writes.Queue(`INSERT INTO rk_unified" not in line)
     return source
 
 
@@ -48,12 +35,12 @@ with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / name
             target.write_text(changed)
             files[str(original)] = str(target)
-    required = {"ascending": 3, "no-index": 1, "no-anchor": 1}
+    required = {"no-index": 1}
     if len(files) != required.get(args.variant, 0):
         raise SystemExit("layout source changed, verify the benchmark substitutions")
     overlay = Path(tmp) / "overlay.json"
     overlay.write_text(json.dumps({"Replace": files}))
-    test = {"compaction": "TestLayoutCompaction", "lookup": "TestCounterLookup"}.get(
+    test = {"lookup": "TestCounterLookup"}.get(
         args.variant, "TestLayoutHistory")
     env = dict(os.environ, RK_LAYOUT_BENCH="1", RK_MILLION="1" if args.million else "")
     subprocess.run(["go", "test", "-overlay=" + str(overlay), "-count=1", "-timeout=60m",

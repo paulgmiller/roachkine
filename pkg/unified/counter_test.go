@@ -1,52 +1,33 @@
 package unified
 
 import (
-	"context"
+	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/paulgmiller/roachkine/pkg/server"
 )
 
-// Probe only the counter's MVCC history. Use exact decimal HLC arithmetic
-// so even two changes at the same wall time can be distinguished.
-func probeTimestamp(t *testing.T, b *backend, want int64, low, high string) (string, int) {
-	t.Helper()
-	ticks := func(stamp string) *big.Int {
-		r, ok := new(big.Rat).SetString(stamp)
-		if !ok {
-			t.Fatal(stamp)
-		}
-		wall, logical := new(big.Int), new(big.Int)
-		scale := big.NewInt(10000000000)
-		wall.QuoRem(r.Mul(r, new(big.Rat).SetInt(scale)).Num(), scale, logical)
-		return wall.Lsh(wall, 31).Add(wall, logical)
+func lookupTime(t *testing.T, b *backend, r int64) (string, error) {
+	var h head
+	if err := h.read(t.Context(), b.pool, b.domain); err != nil {
+		t.Fatal(err)
 	}
-	lo, hi := ticks(low), ticks(high)
-	for probes := 1; lo.Cmp(hi) <= 0; probes++ {
-		mid := new(big.Int).Add(lo, hi)
-		mid.Rsh(mid, 1)
-		wall := new(big.Int).Rsh(mid, 31)
-		at := fmt.Sprintf("%s.%010d", wall, mid.Uint64()&0x7fffffff)
-		var r int64
-		var stamp string
-		q := "SELECT revision,crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME " + at + " WHERE domain=$1 AND kind=0 AND seq=0 AND key=''"
-		if err := b.pool.QueryRow(t.Context(), q, b.domain).Scan(&r, &stamp); err != nil {
-			t.Fatal(err)
-		}
-		if r == want {
-			return stamp, probes
-		}
-		if r < want {
-			lo.Add(mid, big.NewInt(1))
-		} else {
-			hi.Sub(ticks(stamp), big.NewInt(1))
+	return b.resolve(t.Context(), h, r, "read")
+}
+
+func TestLogicalClockBoundary(t *testing.T) {
+	for _, str := range []string{"100.0000000000", "100.0000000001", "100.2147483647"} {
+		if decimalHLC(ticks(str)) != str {
+			t.Fatal(str)
 		}
 	}
-	t.Fatalf("missing revision %d", want)
-	return "", 0
+	if ticks("100.2147483648") != nil {
+		t.Fatal("accepted invalid logical clock")
+	}
 }
 
 func TestCounterLookup(t *testing.T) {
@@ -68,93 +49,88 @@ func TestCounterLookup(t *testing.T) {
 		}
 		r = next
 	}
-	anchor := func(rev int64) string {
-		stamp, e := b.anchorTime(ctx, rev)
-		if e != nil {
-			t.Fatal(e)
-		}
-		return stamp
+
+	var h head
+	if err := h.read(ctx, b.pool, b.domain); err != nil {
+		t.Fatal(err)
 	}
-	// Give binary search the endpoints for free. Sparse search fetches two
-	// checkpoints per interval. Regular anchors are the exact-time oracle.
-	lo, hi := anchor(1), anchor(r)
-	for _, stride := range []int64{1, 64, 1024} {
+	for _, mode := range []string{"cold", "warm"} {
 		var times []time.Duration
-		probes := 0
 		for i := range 100 {
 			rev := int64((i*79)%1023) + 2
-			expected := anchor(rev)
 			started := time.Now()
-			var got string
-			if stride == 1 {
-				got = anchor(rev)
-			} else {
-				left, right := lo, hi
-				if stride == 64 {
-					base := 1 + ((rev-1)/stride)*stride
-					left, right = anchor(base), anchor(base+stride)
-				}
-				var n int
-				got, n = probeTimestamp(t, b, rev, left, right)
-				probes += n
-			}
+			stamp, e := b.resolve(ctx, h, rev, "read")
 			times = append(times, time.Since(started))
-			if compareHLC(got, expected) != 0 {
-				t.Fatalf("revision %d got %s want %s", rev, got, expected)
+			if e != nil {
+				t.Fatal(rev, e)
+			}
+			var mod int64
+			var actual string
+			if err := b.pool.QueryRow(ctx, "SELECT mod_revision,crdb_internal_mvcc_timestamp::STRING FROM rk_unified AS OF SYSTEM TIME "+stamp+" WHERE kind=2 AND domain=$1 AND key=$2", b.domain, []byte(key)).Scan(&mod, &actual); err != nil || mod != rev || compareHLC(actual, stamp) != 0 {
+				t.Fatal(err, rev, mod, stamp, actual)
 			}
 		}
 		slices.Sort(times)
-		t.Logf("stride %d probes %.2f p50 %v p99 %v", stride, float64(probes)/100, times[50], times[98])
+		t.Log(mode, times[50], times[98])
 	}
 }
 
-func TestCompactionIndependentOfCounter(t *testing.T) {
-	db, _ := openDatabase(t, "", false)
-	b := scope(t, db, "pods")
-	b.history = time.Nanosecond
+func TestColdHistoryAfterRestart(t *testing.T) {
+	db, open := testBackend(t, "")
 	ctx := t.Context()
-	key := benchDomain + "/default/a"
-	r, err := b.Create(ctx, key, []byte("one"), 0)
+	key := benchDomain + "/default/reused"
+	r, err := db.Create(ctx, key, []byte("old"), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, _, ok, err := b.Update(ctx, key, []byte("two"), r, 0)
-	if !ok || err != nil {
-		t.Fatal(err)
+	del, _, ok, err := db.Delete(ctx, key, r)
+	if err != nil || !ok {
+		t.Fatal(del, ok, err)
 	}
-	tx, err := b.pool.Begin(ctx)
+	next, err := db.Create(ctx, key, []byte("new"), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SELECT revision FROM rk_unified WHERE kind=0 AND domain=$1 FOR UPDATE", b.domain); err != nil {
-		t.Fatal(err)
+	peer := scope(t, open(), "pods")
+	if peer.recent.get(peer.domain, del) != "" {
+		t.Fatal("expected cold cache")
 	}
-	deadline, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	n, err := b.pruneBatch(deadline, b.domain)
-	if err != nil || n != next {
-		t.Fatalf("prune blocked by counter: %d %v", n, err)
+	wr := peer.Watch(ctx, del)
+	if ev := nextEvent(t, wr); !ev.Delete || ev.KV.ModRevision != del || string(ev.PrevKV.Value) != "old" {
+		t.Fatal(ev)
 	}
-	if err := tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
+	if ev := nextEvent(t, wr); !ev.Create || ev.KV.ModRevision != next || string(ev.KV.Value) != "new" {
+		t.Fatal(ev)
 	}
-	if _, err = b.anchorTime(ctx, next); err != nil {
-		t.Fatal(err)
+	for rev, want := range map[int64]string{1: "", r: "old", del: "", next: "new"} {
+		_, kv, e := peer.Get(ctx, key, rev, false)
+		if e != nil || (want == "" && kv != nil) || (want != "" && (kv == nil || string(kv.Value) != want)) {
+			t.Fatal(rev, kv, e)
+		}
 	}
-	if _, err = b.anchorTime(ctx, r); err == nil {
-		t.Fatal("obsolete anchor retained")
+}
+
+func TestStampCacheEviction(t *testing.T) {
+	var c stampCache
+	c.put("pods", 2, "10.0000000001")
+	c.put("pods", 2+int64(len(c.slots)), "20.0000000001")
+	if c.get("pods", 2) != "" || c.get("services", 2+int64(len(c.slots))) != "" {
+		t.Fatal("cache returned a different revision or domain")
 	}
-	tx, err = b.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+	for input, want := range map[string]string{"101.0000000000": "100.2147483647", "101.0000000001": "101.0000000000"} {
+		if got, err := rewindHLC(input); err != nil || got != want {
+			t.Fatal(input, got, err)
+		}
 	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SELECT revision FROM rk_unified WHERE kind=3 AND domain=$1 FOR UPDATE", b.domain); err != nil {
-		t.Fatal(err)
-	}
-	after, _, ok, err := b.Update(deadline, key, []byte("three"), next, 0)
-	if err != nil || !ok || after != next+1 {
-		t.Fatalf("writer blocked by watermark: %d %v", after, err)
+}
+
+func TestCachedHistoryExpiresEvenWithFreshHead(t *testing.T) {
+	b := &backend{store: &store{history: 10 * time.Nanosecond}, domain: "pods"}
+	b.recent.put("pods", 2, "100.0000000001")
+	h := head{revision: 3, born: "99.0000000000", stamp: "109.0000000000", now: "110.0000000002"}
+	for _, op := range []string{"read", "watch"} {
+		if _, err := b.resolve(t.Context(), h, 2, op); !errors.Is(err, server.ErrCompacted) {
+			t.Fatal(op, err)
+		}
 	}
 }

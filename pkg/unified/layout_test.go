@@ -13,7 +13,6 @@ import (
 
 const benchDomain = "/registry/pods"
 const benchObject = 2
-const benchAnchor = 1
 
 // Zone preferences may take longer to converge than a short fixture load.
 // Wait for all the fixture's ranges, including secondary index spans.
@@ -38,7 +37,7 @@ func settleLeases(t *testing.T, b *backend) {
 
 func checkLayout(t *testing.T, b *backend, phase string) {
 	t.Helper()
-	for _, key := range []string{"0,0,''", fmt.Sprintf("%d,2000000,''", benchAnchor), fmt.Sprintf("%d,0,'/registry/pods/bench/00000'", benchObject), fmt.Sprintf("%d,0,'/registry/pods/bench/09999'", benchObject)} {
+	for _, key := range []string{"0,''", fmt.Sprintf("%d,'/registry/pods/bench/00000'", benchObject), fmt.Sprintf("%d,'/registry/pods/bench/09999'", benchObject)} {
 		var id, store int
 		if err := b.pool.QueryRow(t.Context(), "SELECT range_id,lease_holder FROM [SHOW RANGE FROM TABLE rk_unified FOR ROW ('/registry/pods',"+key+")]").Scan(&id, &store); err != nil {
 			t.Fatal(err)
@@ -55,7 +54,7 @@ func loadHistory(t *testing.T, b *backend, depth int) int64 {
 	for _, stmt := range []string{
 		"ALTER TABLE rk_unified CONFIGURE ZONE USING constraints=COPY FROM PARENT,lease_preferences='[[+host=n1]]'",
 		"ALTER TABLE rk_unified SPLIT AT VALUES ('/registry/pods'),('/registry/pods0')",
-		fmt.Sprintf("ALTER TABLE rk_unified SPLIT AT VALUES ('/registry/pods',%d,0,'/registry/pods/bench/05000')", benchObject),
+		fmt.Sprintf("ALTER TABLE rk_unified SPLIT AT VALUES ('/registry/pods',%d,'/registry/pods/bench/05000')", benchObject),
 	} {
 		if _, e := b.pool.Exec(ctx, stmt); e != nil {
 			t.Fatal(e)
@@ -68,8 +67,6 @@ func loadHistory(t *testing.T, b *backend, depth int) int64 {
 			const source = ` FROM (SELECT x,('/registry/pods/bench/'||lpad(mod(x-2,10000)::STRING,5,'0'))::BYTES AS k FROM generate_series($1::INT8+1,$1::INT8+1000) s(x))`
 			q.Queue(fmt.Sprintf(`UPSERT INTO rk_unified(domain,kind,key,value,create_revision,mod_revision,version,lease)
    SELECT '/registry/pods',%d,k,repeat(md5(x::STRING),128)::BYTES,mod(x-2,10000)+2,x,1+((x-2)//10000),0`, benchObject)+source, start)
-			q.Queue(fmt.Sprintf(`INSERT INTO rk_unified(domain,kind,seq,revision,event_key,operation)
-   SELECT '/registry/pods',%d,x,x,k,IF(x<=10001,'create','update')`, benchAnchor)+source, start)
 			q.Queue("UPDATE rk_unified SET revision=$1 WHERE domain=$2 AND kind=0", start+1000, benchDomain)
 			return tx.SendBatch(ctx, q).Close()
 		}); e != nil {
@@ -177,69 +174,5 @@ func writeLayout(t *testing.T, b *backend, head int64, samples []time.Duration) 
 	wg.Wait()
 	if t.Failed() {
 		t.FailNow()
-	}
-}
-
-// Compare otherwise identical cleanup batches with and without the hot
-// counter lock. Use independent fixtures to avoid reusing compacted rows.
-func TestLayoutCompaction(t *testing.T) {
-	if os.Getenv("RK_LAYOUT_BENCH") == "" {
-		t.Skip("requires disposable three-node layout cluster")
-	}
-	for _, shared := range []bool{true, false} {
-		t.Run(fmt.Sprintf("lock-counter-%v", shared), func(t *testing.T) {
-			db, _ := openDatabase(t, "", false)
-			b := scope(t, db, "pods")
-			head := loadHistory(t, b, 10000)
-			checkLayout(t, b, "before")
-			b.history = time.Nanosecond
-			for i := range 3 {
-				done := make(chan error, 1)
-				start := time.Now()
-				go func() {
-					for j := 0; j < 10; j++ {
-						var err error
-						if shared {
-							err = b.retry(t.Context(), func(tx pgx.Tx) error {
-								if _, e := tx.Exec(t.Context(), `SELECT revision FROM rk_unified WHERE kind=0 AND seq=0 AND key='' AND domain=$1 FOR UPDATE`, benchDomain); e != nil {
-									return e
-								}
-								n, e := pruneTx(t.Context(), tx, benchDomain, b.history)
-								if e == nil && n != pruneLimit {
-									return fmt.Errorf("pruned %d", n)
-								}
-								return e
-							})
-						} else {
-							var n int64
-							n, err = b.pruneBatch(t.Context(), benchDomain)
-							if err == nil && n != pruneLimit {
-								err = fmt.Errorf("pruned %d", n)
-							}
-						}
-						if err != nil {
-							done <- err
-							return
-						}
-						time.Sleep(30 * time.Millisecond)
-					}
-					done <- nil
-				}()
-				samples := make([]time.Duration, 400)
-				writeLayout(t, b, head, samples)
-				elapsed := time.Since(start)
-				if e := <-done; e != nil {
-					t.Fatal(e)
-				}
-				head += 400
-				slices.Sort(samples)
-				t.Logf("trial=%d lock=%t rate=%.2f p99=%.3f cleanup=5000", i, shared, 400/elapsed.Seconds(), float64(samples[395])/1e6)
-			}
-			checkLayout(t, b, "after")
-			var floor, actual int64
-			if e := b.pool.QueryRow(t.Context(), "SELECT c.revision,w.revision "+watermarks, benchDomain).Scan(&actual, &floor); e != nil || floor != 15000 || actual != head {
-				t.Fatal(e, floor, actual, head)
-			}
-		})
 	}
 }

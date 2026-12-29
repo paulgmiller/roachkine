@@ -2,7 +2,7 @@
 
 RoachKine serves the Kubernetes etcd v3 storage interface on CockroachDB
 v26.2.x using unified MVCC. Start with a fresh database or reopen an
-existing unified store. Older formats, including `rk_versions`, are rejected.
+existing format 2 store. Older formats, including `rk_versions`, are rejected.
 RoachKine does not migrate existing data.
 
 ## Start a unified store
@@ -20,17 +20,26 @@ make build
 bin/roachkine --endpoint 'cockroach://user:password@host:26257/kubernetes?sslmode=verify-full'
 ```
 
-Each resource prefix owns a sequential revision counter. One serializable
-transaction updates the counter, changes the live key and records the key
-and operation at that revision. The anchor's committed timestamp pins
-historical LISTs to the correct CockroachDB snapshot. Watches pair object
-changes with anchors and replay by revision, including physical deletes.
+Each resource prefix owns a sequential revision counter. A serializable
+mutation updates that counter and changes one live key. The primary key
+of `rk_unified` is `(domain, kind, key)`. Kind 0 holds the counter with an
+empty key and kind 2 holds live objects. A domain can span multiple ranges.
 
-The `rk_unified` primary key is `(domain, kind, seq DESC, key)`. The four
-row kinds are counter, revision anchor, live object and compaction floor,
-in that order. New anchors sort next to the counter. One resource may
-still span several ranges. Cleanup locks the floor and removes at most
-500 expired anchors per transaction. CockroachDB reclaims object history.
+The counter and object share a commit timestamp. Watches pair their
+changefeed events by domain and timestamp, including physical deletes.
+Latest reads and live watches skip historical lookup. For older revisions
+each process caches 8,192 committed timestamps across all domains. On a
+miss the server probes the counter's MVCC history, starting immediately
+before the head for the two most recent prior revisions. CockroachDB
+reclaims history. No per-revision row or cleanup transaction is needed.
+
+Track `kine_cockroach_events_total` by `operation`. Divide the rate of
+`read_search` by the combined rate of `read_get`, `read_list`, `read_stream`
+and `read_count` to estimate how often reads search history. Pinned GETs
+use the list path. Compare `watch_search` with `watch_start` for watches.
+The corresponding `*_cache` counters count timestamp hits and `*_probe`
+counts individual SQL probes. Retries may cause multiple lookups per read.
+
 The default history window is one hour and the MVCC GC window is two
 hours. Unified endpoints can set `history-retention` and `gc-retention`
 as Go durations. GC must be at least twice the history window. Replicas

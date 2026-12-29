@@ -47,7 +47,7 @@ func BenchmarkNativeMixed(b *testing.B) {
 	writes := make([]time.Duration, b.N)
 	gets := make([]time.Duration, b.N)
 	pages := make([]time.Duration, (b.N+7)/8)
-	retries := func(db *backend) float64 {
+	metricValue := func(db *backend, operation string) float64 {
 		reg := prometheus.NewRegistry()
 		reg.MustRegister(db.metrics)
 		families, err := reg.Gather()
@@ -57,7 +57,7 @@ func BenchmarkNativeMixed(b *testing.B) {
 		for _, family := range families {
 			for _, m := range family.Metric {
 				for _, label := range m.Label {
-					if label.GetValue() == "transaction_retry" {
+					if label.GetValue() == operation {
 						return m.GetCounter().GetValue()
 					}
 				}
@@ -65,6 +65,7 @@ func BenchmarkNativeMixed(b *testing.B) {
 		}
 		return 0
 	}
+	retries := func(db *backend) float64 { return metricValue(db, "transaction_retry") }
 	writeRetries, readRetries := retries(db), retries(peer)
 	var wg sync.WaitGroup
 	b.ResetTimer()
@@ -123,6 +124,9 @@ func BenchmarkNativeMixed(b *testing.B) {
 	}
 	wg.Wait()
 	b.StopTimer()
+	for _, name := range []string{"read_cache", "read_search", "read_probe", "read_count", "read_get", "read_list"} {
+		b.ReportMetric(metricValue(peer, name), name)
+	}
 
 	if b.Failed() {
 		return
